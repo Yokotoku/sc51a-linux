@@ -1,0 +1,397 @@
+diff --git a/PcBdsPkg/MsBootPolicy/MsBootPolicy.c b/PcBdsPkg/MsBootPolicy/MsBootPolicy.c
+index 25ac988f..929beb0b 100644
+--- a/PcBdsPkg/MsBootPolicy/MsBootPolicy.c
++++ b/PcBdsPkg/MsBootPolicy/MsBootPolicy.c
+@@ -6,6 +6,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
+ **/
+ 
+ #include "MsBootPolicy.h"
++#include <Guid/FileInfo.h>
+ 
+ #define USB_DRIVE_SECOND_CHANCE_DELAY_S  6
+ 
+@@ -260,6 +261,295 @@ DisplayDevicePaths (
+   }
+ }
+ 
++STATIC
++VOID
++DumpProtocolHandles (
++  IN EFI_GUID  *ProtocolGuid,
++  IN CHAR16    *Name
++  )
++{
++  EFI_HANDLE  *Handles;
++  UINTN       HandleCount;
++  UINTN       Index;
++  EFI_STATUS  Status;
++  CHAR16      *TmpStr;
++
++  Handles     = NULL;
++  HandleCount = 0;
++  Status      = gBS->LocateHandleBuffer (ByProtocol, ProtocolGuid, NULL, &HandleCount, &Handles);
++  if (EFI_ERROR (Status)) {
++    Print (L"%-18s : 0 (%r)\n", Name, Status);
++    return;
++  }
++
++  Print (L"%-18s : %d\n", Name, HandleCount);
++  for (Index = 0; Index < HandleCount; Index++) {
++    TmpStr = ConvertDevicePathToText (DevicePathFromHandle (Handles[Index]), TRUE, TRUE);
++    if (TmpStr != NULL) {
++      Print (L"  [%d] %s\n", Index, TmpStr);
++      FreePool (TmpStr);
++    } else {
++      Print (L"  [%d] NULL\n", Index);
++    }
++  }
++
++  if (Handles != NULL) {
++    FreePool (Handles);
++  }
++}
++
++STATIC
++VOID
++CheckFsFile (
++  IN EFI_FILE_PROTOCOL  *Root,
++  IN CHAR16             *Path
++  )
++{
++  EFI_FILE_PROTOCOL  *File;
++  EFI_FILE_INFO      *Info;
++  UINTN              InfoSize;
++  EFI_STATUS         Status;
++
++  Status = Root->Open (Root, &File, Path, EFI_FILE_MODE_READ, 0);
++  if (EFI_ERROR (Status)) {
++    Print (L"  %-24s : open failed (%r)\n", Path, Status);
++    return;
++  }
++
++  InfoSize = 0;
++  Status   = File->GetInfo (File, &gEfiFileInfoGuid, &InfoSize, NULL);
++  if (Status == EFI_BUFFER_TOO_SMALL) {
++    Info = AllocatePool (InfoSize);
++    if (Info != NULL) {
++      Status = File->GetInfo (File, &gEfiFileInfoGuid, &InfoSize, Info);
++      if (!EFI_ERROR (Status)) {
++        Print (L"  %-24s : %u bytes\n", Path, (UINT32)Info->FileSize);
++      } else {
++        Print (L"  %-24s : get info failed (%r)\n", Path, Status);
++      }
++      FreePool (Info);
++    } else {
++      Print (L"  %-24s : open OK (no memory)\n", Path);
++    }
++  } else {
++    Print (L"  %-24s : open OK\n", Path);
++  }
++
++  File->Close (File);
++}
++
++STATIC
++VOID
++CheckFsBootFiles (
++  IN EFI_HANDLE  Handle,
++  IN UINTN       Index
++  )
++{
++  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *Sfs;
++  EFI_FILE_PROTOCOL                *Root;
++  EFI_DEVICE_PATH_PROTOCOL         *DevicePath;
++  EFI_STATUS                       Status;
++  CHAR16                           *TmpStr;
++
++  DevicePath = DevicePathFromHandle (Handle);
++  Print (L"\nFS[%d] keep=%d bootable=%d\n",
++         Index,
++         ((DevicePath != NULL) && FilterNoUSB (DevicePath)) ? 1 : 0,
++         MsBootPolicyLibIsDeviceBootable (Handle) ? 1 : 0
++         );
++  TmpStr = ConvertDevicePathToText (DevicePath, TRUE, TRUE);
++  if (TmpStr != NULL) {
++    Print (L"  %s\n", TmpStr);
++    FreePool (TmpStr);
++  }
++
++  Status = gBS->HandleProtocol (Handle, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Sfs);
++  if (EFI_ERROR (Status)) {
++    Print (L"  HandleProtocol(SimpleFileSystem) failed: %r\n", Status);
++    return;
++  }
++
++  Status = Sfs->OpenVolume (Sfs, &Root);
++  if (EFI_ERROR (Status)) {
++    Print (L"  OpenVolume failed: %r\n", Status);
++    return;
++  }
++
++  CheckFsFile (Root, L"\\EFI\\BOOT\\BOOTAA64.EFI");
++  CheckFsFile (Root, L"\\INITRD.GZ");
++  CheckFsFile (Root, L"\\X1Q.DTB");
++
++  Root->Close (Root);
++}
++
++STATIC
++VOID
++CheckAllFileSystems (
++  VOID
++  )
++{
++  EFI_HANDLE  *Handles;
++  UINTN       HandleCount;
++  UINTN       Index;
++  EFI_STATUS  Status;
++
++  Handles     = NULL;
++  HandleCount = 0;
++  Status      = gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleFileSystemProtocolGuid, NULL, &HandleCount, &Handles);
++  if (EFI_ERROR (Status)) {
++    Print (L"SimpleFileSystem enumeration failed: %r\n", Status);
++    return;
++  }
++
++  Print (L"\n=== SimpleFileSystem boot files ===\n");
++  for (Index = 0; Index < HandleCount; Index++) {
++    CheckFsBootFiles (Handles[Index], Index);
++  }
++
++  if (Handles != NULL) {
++    FreePool (Handles);
++  }
++}
++
++STATIC
++BOOLEAN
++FsFileExists (
++  IN EFI_FILE_PROTOCOL  *Root,
++  IN CHAR16             *Path
++  )
++{
++  EFI_FILE_PROTOCOL  *File;
++  EFI_STATUS         Status;
++
++  Status = Root->Open (Root, &File, Path, EFI_FILE_MODE_READ, 0);
++  if (EFI_ERROR (Status)) {
++    return FALSE;
++  }
++
++  File->Close (File);
++  return TRUE;
++}
++
++STATIC
++VOID
++CheckFsBootFilesCompact (
++  IN EFI_HANDLE  Handle,
++  IN UINTN       Index
++  )
++{
++  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *Sfs;
++  EFI_FILE_PROTOCOL                *Root;
++  EFI_DEVICE_PATH_PROTOCOL         *DevicePath;
++  EFI_STATUS                       Status;
++  CHAR16                           *TmpStr;
++  BOOLEAN                          Keep;
++  BOOLEAN                          Bootable;
++  BOOLEAN                          VolumeOk;
++  BOOLEAN                          BootFile;
++  BOOLEAN                          Initrd;
++  BOOLEAN                          Dtb;
++
++  DevicePath = DevicePathFromHandle (Handle);
++  Keep       = ((DevicePath != NULL) && FilterNoUSB (DevicePath));
++  Bootable   = MsBootPolicyLibIsDeviceBootable (Handle);
++  VolumeOk   = FALSE;
++  BootFile   = FALSE;
++  Initrd     = FALSE;
++  Dtb        = FALSE;
++
++  Status = gBS->HandleProtocol (Handle, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Sfs);
++  if (!EFI_ERROR (Status)) {
++    Status = Sfs->OpenVolume (Sfs, &Root);
++    if (!EFI_ERROR (Status)) {
++      VolumeOk = TRUE;
++      BootFile = FsFileExists (Root, L"\\EFI\\BOOT\\BOOTAA64.EFI");
++      Initrd   = FsFileExists (Root, L"\\INITRD.GZ");
++      Dtb      = FsFileExists (Root, L"\\X1Q.DTB");
++      Root->Close (Root);
++    }
++  }
++
++  DEBUG ((
++    DEBUG_ERROR,
++    "FS%d K%d P%d V%d B%d I%d D%d\n",
++    Index,
++    Keep ? 1 : 0,
++    Bootable ? 1 : 0,
++    VolumeOk ? 1 : 0,
++    BootFile ? 1 : 0,
++    Initrd ? 1 : 0,
++    Dtb ? 1 : 0
++    ));
++
++  TmpStr = ConvertDevicePathToText (DevicePath, TRUE, TRUE);
++  if (TmpStr != NULL) {
++    DEBUG ((DEBUG_ERROR, " %s\n", TmpStr));
++    FreePool (TmpStr);
++  }
++}
++
++STATIC
++EFI_STATUS
++RunFsCheck (
++  VOID
++  )
++{
++  EFI_HANDLE  *Handles;
++  UINTN       HandleCount;
++  UINTN       Index;
++  EFI_STATUS  Status;
++
++  DEBUG ((DEBUG_ERROR, "\f\nX1Q FS CHECK\n"));
++  EfiBootManagerConnectAll ();
++  gBS->Stall (2 * 1000 * 1000);
++
++  Handles     = NULL;
++  HandleCount = 0;
++  Status      = gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleFileSystemProtocolGuid, NULL, &HandleCount, &Handles);
++  if (EFI_ERROR (Status)) {
++    DEBUG ((DEBUG_ERROR, "FS enum failed: %r\n", Status));
++  } else {
++    DEBUG ((DEBUG_ERROR, "FS count: %d\n", (UINT32)HandleCount));
++    for (Index = 0; Index < HandleCount; Index++) {
++      CheckFsBootFilesCompact (Handles[Index], Index);
++    }
++
++    FreePool (Handles);
++  }
++
++  DEBUG ((DEBUG_ERROR, "FS check done\n"));
++  gBS->Stall (60 * 1000 * 1000);
++  return EFI_ABORTED;
++}
++
++STATIC
++EFI_STATUS
++RunDiagnostics (
++  VOID
++  )
++{
++  UINTN  Round;
++
++  Print (L"\n=== x1q UEFI diagnostics ===\n");
++  Print (L"ConnectAll + enumerate UFS/BlockIo/Partition/FS\n");
++  for (Round = 0; Round < 3; Round++) {
++    EfiBootManagerConnectAll ();
++    gBS->Stall (2 * 1000 * 1000);
++    Print (L"\n--- round %d ---\n", Round + 1);
++    DumpProtocolHandles (&gEfiUfsDeviceConfigProtocolGuid, L"UfsDeviceConfig");
++    DumpProtocolHandles (&gEfiBlockIoProtocolGuid, L"BlockIo");
++    DumpProtocolHandles (&gEfiPartitionInfoProtocolGuid, L"PartitionInfo");
++    DumpProtocolHandles (&gEfiDiskIoProtocolGuid, L"DiskIo");
++    DumpProtocolHandles (&gEfiSimpleFileSystemProtocolGuid, L"SimpleFileSystem");
++  }
++
++  CheckAllFileSystems ();
++
++  Print (L"\nDiagnostics done. Returning to Boot Manager.\n");
++  gBS->Stall (30 * 1000 * 1000);
++  return EFI_ABORTED;
++}
++
+ VOID
+ SortHandles (
+   EFI_HANDLE  *HandleBuffer,
+@@ -324,6 +614,7 @@ SelectAndBootDevice (
+   EFI_BOOT_MANAGER_LOAD_OPTION  BootOption;
+   CHAR16                        *TmpStr;
+   EFI_DEVICE_PATH_PROTOCOL      *DevicePath;
++  BOOLEAN                       Bootable;
+ 
+   Status = gBS->LocateHandleBuffer (
+                   ByProtocol,
+@@ -364,7 +655,9 @@ SelectAndBootDevice (
+ 
+     DEBUG ((DEBUG_INFO, "Selecting device %s", TmpStr));
+     DEBUG ((DEBUG_INFO, "\n"));
+-    if (MsBootPolicyLibIsDeviceBootable (Handles[Index])) {
++    Bootable = MsBootPolicyLibIsDeviceBootable (Handles[Index]);
++    DEBUG ((DEBUG_ERROR, "MsBoot: candidate %d bootable=%d\n", Index, Bootable ? 1 : 0));
++    if (Bootable) {
+       EfiBootManagerInitializeLoadOption (
+         &BootOption,
+         LoadOptionNumberUnassigned,
+@@ -386,6 +679,8 @@ SelectAndBootDevice (
+ 
+       EfiBootManagerBoot (&BootOption);
+       Status = BootOption.Status;
++      DEBUG ((DEBUG_ERROR, "MsBoot: EfiBootManagerBoot option status=%r\n", Status));
++      DEBUG ((DEBUG_INFO, "MsBootPolicy: EfiBootManagerBoot returned %r\n", Status));
+ 
+       EfiBootManagerFreeLoadOption (&BootOption);
+       // if EFI_SUCCESS, device was booted, and the return is back to setup
+@@ -621,6 +916,10 @@ MsBootPolicyEntry (
+     case 'S':       // "SDD"
+       BootSequence = mSddBootSequence;
+       break;
++    case 'D':       // "D" diagnostics
++      return RunDiagnostics ();
++    case 'F':       // "F" compact filesystem check
++      return RunFsCheck ();
+     case 'M':      // "MS" Default of SDD->USB->PXE  , "MA" Default of USB->PXE->SDD
+     default:       // Try the default boot option is the parameter is messed up
+       AltBootRequest = ('A' == *(Parameters + 1));
+@@ -670,6 +969,7 @@ MsBootPolicyEntry (
+           DEBUG ((DEBUG_ERROR, "%a Unable to set console mode - %r\n", __FUNCTION__, GraphicStatus));
+         }
+ 
++        DEBUG ((DEBUG_ERROR, "\fGCM HDD CLEAR\n"));
+         Status = SelectAndBootDevice (&gEfiSimpleFileSystemProtocolGuid, FilterNoUSB);
+         break;
+       case MsBootUSB:
+@@ -678,6 +978,7 @@ MsBootPolicyEntry (
+           DEBUG ((DEBUG_ERROR, "%a Unable to set console mode - %r\n", __FUNCTION__, GraphicStatus));
+         }
+ 
++        DEBUG ((DEBUG_ERROR, "\fGCM USB CLEAR\n"));
+         Status = SelectAndBootDevice (&gEfiSimpleFileSystemProtocolGuid, FilterOnlyUSB);
+         if (Status == EFI_NOT_FOUND) {
+           DEBUG ((DEBUG_WARN, "USB boot desired, but no USB devices found on first attempt\n"));
+diff --git a/PcBdsPkg/MsBootPolicy/MsBootPolicy.h b/PcBdsPkg/MsBootPolicy/MsBootPolicy.h
+index 2dcf1d42..b917903e 100644
+--- a/PcBdsPkg/MsBootPolicy/MsBootPolicy.h
++++ b/PcBdsPkg/MsBootPolicy/MsBootPolicy.h
+@@ -18,7 +18,11 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
+ #include <Guid/StatusCodeDataTypeVariable.h>
+ 
+ #include <Protocol/Bds.h>
++#include <Protocol/BlockIo.h>
+ #include <Protocol/DevicePath.h>
++#include <Protocol/DiskIo.h>
++#include <Protocol/PartitionInfo.h>
++#include <Protocol/UfsDeviceConfig.h>
+ #include <Protocol/LoadedImage.h>
+ #include <Protocol/LoadFile.h>
+ #include <Protocol/SimpleFileSystem.h>
+diff --git a/PcBdsPkg/MsBootPolicy/MsBootPolicy.inf b/PcBdsPkg/MsBootPolicy/MsBootPolicy.inf
+index 430550d0..7801b037 100644
+--- a/PcBdsPkg/MsBootPolicy/MsBootPolicy.inf
++++ b/PcBdsPkg/MsBootPolicy/MsBootPolicy.inf
+@@ -54,9 +54,13 @@
+ [Guids]
+ 
+ [Protocols]
++  gEfiBlockIoProtocolGuid
++  gEfiDiskIoProtocolGuid
++  gEfiPartitionInfoProtocolGuid
+   gEfiSimpleFileSystemProtocolGuid
+   gEfiLoadFileProtocolGuid
+   gEfiLoadedImageProtocolGuid
++  gEfiUfsDeviceConfigProtocolGuid
+ 
+ [FeaturePcd]
+ 

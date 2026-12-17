@@ -1,0 +1,43 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# SC-51A: power off so that the NEXT USB-C power-on starts the phone again (Claude, 2026-12-04, journal #113).
+# Why: a plain poweroff clears the PMIC's CBLPWR trigger (kernel patch 0002,
+# so that USB power present at power-off does not restart the phone at once); with the battery connected the PMIC
+# keeps that, and re-plugging USB-C does not start the phone, only the power key does. The kernel knob x1q_cbl_on_poweroff (patch 0013) keeps the trigger at power-off, but with USB
+# power still present the PMIC would start the phone again at once. So: wait until USB power is gone (the user
+# unplugs USB-C, or the hub's PD input), then power off with the trigger kept.
+# usage (as root; runs detached because unplugging also ends ssh over the hub):
+#   sudo x1q-off            -> waits up to WAIT_S (300) s for VBUS 0 on 2 reads in a row, then powers off
+#   sudo x1q-off --cancel   -> stop waiting
+# Not unplugged in time -> nothing happens (logged).
+# Log: /srv/claude/power/off-<UTC>.log
+WAIT_S=${WAIT_S:-300}
+if [ "${1:-}" = --cancel ]; then systemctl stop x1q-off-wait 2>/dev/null; echo "cancelled"; exit 0; fi
+if [ "${1:-}" != --run ]; then
+  [ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
+  systemd-run -q --unit=x1q-off-wait --collect -E WAIT_S="$WAIT_S" /bin/sh "$0" --run || exit 1
+  echo "x1q-off: unplug USB-C (or the hub's PD input) within ${WAIT_S}s; the phone then powers off."
+  echo "         Plugging USB-C in later starts it. Cancel: sudo x1q-off --cancel"
+  exit 0
+fi
+L=/srv/claude/power/off-$(date -u +%Y%m%dT%H%M%SZ).log; mkdir -p "${L%/*}" 2>/dev/null || L=/run/x1q-off.log
+log() { echo "$(date -u +%T) $*" >> "$L"; sync "$L" 2>/dev/null; }
+K=$(ls /sys/bus/platform/devices/*pon@800/x1q_cbl_on_poweroff 2>/dev/null | head -1)
+[ -n "$K" ] || { log "ABORT: kernel without x1q_cbl_on_poweroff"; exit 1; }
+vbus() { sed -n 's/.* vbus=\([01]\).*/\1/p' /run/x1q-usbc.state 2>/dev/null; }
+log "# start wait=${WAIT_S}s state='$(cat /run/x1q-usbc.state 2>/dev/null)'"
+logger -t x1q-off "waiting ${WAIT_S}s for USB power to be removed"
+n=0; t=0
+while [ $t -lt "$WAIT_S" ]; do
+  if [ "$(vbus)" = 0 ]; then n=$((n + 1)); else n=0; fi
+  if [ $n -ge 2 ]; then
+    echo 1 > "$K"; k=$(cat "$K")
+    if [ "$k" != 1 ]; then log "ABORT: knob reads '$k' after writing 1"; exit 1; fi
+    log "USB power gone (state '$(cat /run/x1q-usbc.state)'); CBL trigger kept (knob=$k) -> poweroff"
+    logger -t x1q-off "USB power gone; power off with the CBL trigger kept"
+    sync; systemctl poweroff; exit 0
+  fi
+  sleep 5; t=$((t + 5))
+done
+log "not unplugged within ${WAIT_S}s: nothing done (knob stays 0)"
+logger -t x1q-off "timeout: not powered off"

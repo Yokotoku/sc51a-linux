@@ -1,0 +1,57 @@
+#!/bin/busybox sh
+# SPDX-License-Identifier: MIT
+
+set -u
+
+IMG=${1:-/tmp/rootfs-debian-trixie-arm64.ext4.gz}
+DEV=${2:-/dev/sda29}
+SHA=${3:-}
+CONFIRM=${CONFIRM:-}
+EXPECTED_BYTES=${EXPECTED_BYTES:-9459429376}
+
+case "$DEV" in
+  /dev/sd?29) ;;
+  *)
+    echo "refusing device: $DEV"
+    exit 1
+    ;;
+esac
+
+[ -b "$DEV" ] || { echo "not a block device: $DEV"; exit 1; }
+[ -r "$IMG" ] || { echo "not readable: $IMG"; exit 1; }
+
+busybox gzip -t "$IMG" || { echo "gzip test failed: $IMG"; exit 1; }
+
+if [ -n "$SHA" ]; then
+  got="$(busybox sha256sum "$IMG" | busybox awk '{print $1}')"
+  if [ "$got" != "$SHA" ]; then
+    echo "sha256 mismatch: got $got expected $SHA"
+    exit 1
+  fi
+fi
+
+name=${DEV##*/}
+[ -r "/sys/class/block/$name/size" ] || { echo "missing size: /sys/class/block/$name/size"; exit 1; }
+sectors=$(busybox cat "/sys/class/block/$name/size")
+part_bytes=$((sectors * 512))
+if [ "$part_bytes" -lt "$EXPECTED_BYTES" ]; then
+  echo "partition too small: $part_bytes < $EXPECTED_BYTES"
+  exit 1
+fi
+
+echo "image: $IMG"
+echo "device: $DEV"
+echo "partition bytes: $part_bytes"
+echo "expected image bytes: $EXPECTED_BYTES"
+echo "this overwrites the super partition"
+echo "type INSTALL to continue"
+
+if [ "$CONFIRM" != "INSTALL" ]; then
+  printf 'confirm: '
+  read answer
+  [ "$answer" = "INSTALL" ] || { echo "aborted"; exit 1; }
+fi
+
+busybox gzip -dc "$IMG" | busybox dd of="$DEV" bs=4M conv=fsync
+busybox sync
+echo "S1-INSTALL-DONE $DEV"

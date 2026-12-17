@@ -1,0 +1,46 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# SC-51A: add (or replace) a Wi-Fi network for wlan0 (Claude, 2026-11-30; docs/wifi.md).
+# Run it yourself in an SSH terminal: sudo x1q-wifi-add
+# The passphrase is read without echo and stored only as the WPA-PSK hash (wpa_passphrase) in
+# /etc/wpa_supplicant/wpa_supplicant-wlan0.conf (root, 600). Nothing is logged.
+# List: sudo x1q-wifi-add --list    Remove: sudo x1q-wifi-add --remove "<SSID>"
+set -eu
+[ "$(id -u)" = 0 ] || { echo "run with sudo" >&2; exit 2; }
+CONF=/etc/wpa_supplicant/wpa_supplicant-wlan0.conf
+umask 077
+if [ ! -e "$CONF" ]; then
+  printf 'ctrl_interface=DIR=/run/wpa_supplicant GROUP=netdev\nupdate_config=0\ncountry=JP\n' > "$CONF"
+fi
+chmod 600 "$CONF"
+strip() {  # remove the network block whose ssid is "$1"
+  awk -v s="\"$1\"" '
+    /^network=\{/ {buf=$0 "\n"; inb=1; drop=0; next}
+    inb { buf=buf $0 "\n"; t=$0; gsub(/^[ \t]+/, "", t); if (t == "ssid=" s) drop=1
+          if ($0 ~ /^\}/) { if (!drop) printf "%s", buf; inb=0 } next }
+    { print }' "$CONF" > "$CONF.new" && mv "$CONF.new" "$CONF"
+}
+reload() {
+  if [ -e /sys/class/net/wlan0 ]; then
+    systemctl restart wpa_supplicant@wlan0.service && echo "wpa_supplicant@wlan0 restarted"
+  else
+    echo "wlan0 is not present now; the setting is used when the adapter is plugged in"
+  fi
+}
+case "${1:-}" in
+  --list) grep -E '^[[:space:]]*ssid=' "$CONF" | sed 's/^[[:space:]]*//' || echo "(no networks)"; exit 0 ;;
+  --remove) [ -n "${2:-}" ] || { echo "usage: --remove <SSID>" >&2; exit 2; }; strip "$2"; reload; exit 0 ;;
+esac
+printf 'SSID: '; IFS= read -r SSID
+[ -n "$SSID" ] || { echo "empty SSID" >&2; exit 1; }
+stty -echo 2>/dev/null || true
+printf 'Passphrase (8-63 characters, not shown): '; IFS= read -r PASS; echo
+stty echo 2>/dev/null || true
+printf 'Priority (higher wins, default 10): '; IFS= read -r PRIO; PRIO=${PRIO:-10}
+case "$PRIO" in *[!0-9]*) echo "priority must be a number" >&2; exit 1 ;; esac
+BLOCK=$(printf '%s\n' "$PASS" | wpa_passphrase "$SSID") || { echo "wpa_passphrase failed (passphrase 8-63 characters?)" >&2; exit 1; }
+PASS=""
+strip "$SSID"
+printf '%s\n' "$BLOCK" | grep -v '^[[:space:]]*#psk=' | sed "s/^}/\tpriority=$PRIO\n}/" >> "$CONF"
+echo "saved \"$SSID\" (priority $PRIO) in $CONF"
+reload

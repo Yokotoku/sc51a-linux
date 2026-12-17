@@ -1,0 +1,12 @@
+[Unit]
+Description=SC-51A: clean poweroff when the battery is low and not charging (SOC <= 15 % or VCELL <= 3.45 V)
+# srv.mount: /srv is nofail, so local-fs.target does not wait for it (logs went to /run, 2026-11-26)
+After=local-fs.target srv.mount
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/sbin/x1q-lowbat
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

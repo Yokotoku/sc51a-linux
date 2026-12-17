@@ -1,0 +1,132 @@
+From 8b48d6f0b5d32917af306fdae82913357fd3e40b Mon Sep 17 00:00:00 2001
+From: Yokotoku <Yokotoku@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 00:19:24 +0900
+Subject: [PATCH 2/2] x1q: dts: aDSP reserved 44 MB (re-split of already
+ reserved space), NPU clock controllers and NPU node for the out-of-tree
+ x1q-npucc/x1q-npu (c41)
+
+---
+ .../boot/dts/qcom/sm8250-samsung-x1q.dts      | 103 ++++++++++++++++++
+ 1 file changed, 103 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts b/arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts
+index 610beca88..6f93570bb 100644
+--- a/arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts
+@@ -3,6 +3,7 @@
+ /dts-v1/;
+ 
+ #include "sm8250-samsung-common.dtsi"
++#include <dt-bindings/clock/x1q,sm8250-npucc.h>
+ 
+ / {
+ 	model = "Samsung Galaxy S20";
+@@ -480,3 +481,105 @@ &gmu {
+ &adreno_smmu {
+ 	status = "okay";
+ };
++
++/*
++ * c41 (Claude, 2026-12-05, docs/accel-bringup.md): aDSP and NPU.
++ *
++ * aDSP: the stock Samsung adsp firmware spans 44 MB (0x2c00000; Samsung's dtbo also reserves 44 MB for it, at
++ * 0x8a700000), mainline reserves 29 MB. Re-split the range that is ALREADY reserved (no-map) from 0x8a100000 to
++ * 0x90500000 (adsp 29 MB + spss 1 MB + cdsp_secure_heap 70 MB): adsp 44 MB, spss 1 MB, secure heap 55 MB. Linux
++ * gets no memory more or less. spss and the secure heap are not used by this Linux (no SPSS, no content protection).
++ * The adsp firmware is relocatable, mdt_loader moves it to the start of the region.
++ */
++&adsp_mem {
++	reg = <0x0 0x8a100000 0x0 0x2c00000>;
++};
++
++&spss_mem {
++	reg = <0x0 0x8cd00000 0x0 0x100000>;
++};
++
++&cdsp_secure_heap {
++	reg = <0x0 0x8ce00000 0x0 0x3700000>;
++};
++
++/*
++ * NPU (out-of-tree modules x1q-npucc and x1q-npu, kernel/x1q-modules/; blacklisted at boot, loaded by x1q-accel).
++ * Register blocks, interrupts, clocks and power levels from Samsung's SM8250 kernel (kona-npu.dtsi, kona.dtsi,
++ * kona-v2.dtsi: npucc-kona-v2, msm_npu, pil npu PAS id 23). The firmware region is mainline's npu_mem (5 MB at
++ * 0x86900000; Samsung's dtbo puts it at 0x8d400000, the npu firmware is relocatable). No iommus yet: stage 1 only
++ * boots the firmware and runs an IPC loopback, it maps no buffers.
++ */
++&soc {
++	npucc: clock-controller@9980000 {
++		compatible = "x1q,sm8250-npucc";
++		reg = <0x0 0x09980000 0x0 0x10000>;
++		clocks = <&rpmhcc RPMH_CXO_CLK>, <&rpmhcc RPMH_CXO_CLK_A>,
++			 <&gcc GCC_NPU_GPLL0_CLK_SRC>, <&gcc GCC_NPU_GPLL0_DIV_CLK_SRC>,
++			 <&gcc GCC_NPU_CFG_AHB_CLK>, <&gcc GCC_NPU_AXI_CLK>, <&gcc GCC_NPU_DMA_CLK>;
++		clock-names = "bi_tcxo", "bi_tcxo_ao", "gpll0", "gpll0_div", "iface",
++			      "gcc_npu_noc_axi_clk", "gcc_npu_noc_dma_clk";
++		power-domains = <&rpmhpd SM8250_CX>;
++		required-opps = <&rpmhpd_opp_low_svs>;
++		#clock-cells = <1>;
++		#reset-cells = <1>;
++		#power-domain-cells = <1>;
++	};
++
++	npu_dspcc: clock-controller@9800000 {
++		compatible = "x1q,sm8250-npu-dspcc";
++		reg = <0x0 0x09800000 0x0 0x20000>;	/* NPU QDSP6SS + its PLL at +0x10000 */
++		clocks = <&rpmhcc RPMH_CXO_CLK>;
++		clock-names = "bi_tcxo";
++		power-domains = <&rpmhpd SM8250_CX>;
++		required-opps = <&rpmhpd_opp_low_svs>;
++		#clock-cells = <1>;
++	};
++
++	npu: npu@9900000 {
++		compatible = "x1q,sm8250-npu";
++		reg = <0x0 0x09900000 0x0 0x20000>,
++		      <0x0 0x099f0000 0x0 0x10000>,
++		      <0x0 0x09980000 0x0 0x10000>,
++		      <0x0 0x17c00000 0x0 0x1000>,
++		      <0x0 0x01f40000 0x0 0x40000>;
++		reg-names = "tcm", "core", "cc", "apss_shared", "tcsr";
++		interrupts = <GIC_SPI 364 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_SPI 366 IRQ_TYPE_EDGE_RISING>,
++			     <GIC_SPI 368 IRQ_TYPE_EDGE_RISING>,
++			     <GIC_SPI 365 IRQ_TYPE_LEVEL_HIGH>;
++		interrupt-names = "error_irq", "wdg_bite_irq", "ipc_irq", "general_irq";
++		clocks = <&npucc NPU_CC_XO_CLK>, <&npucc NPU_CC_CORE_CLK>,
++			 <&npucc NPU_CC_CAL_HM0_CLK>, <&npucc NPU_CC_CAL_HM1_CLK>,
++			 <&npucc NPU_CC_CAL_HM0_CDC_CLK>, <&npucc NPU_CC_CAL_HM1_CDC_CLK>,
++			 <&npucc NPU_CC_NOC_AXI_CLK>, <&npucc NPU_CC_NOC_AHB_CLK>, <&npucc NPU_CC_NOC_DMA_CLK>,
++			 <&npucc NPU_CC_LLM_CLK>, <&npucc NPU_CC_LLM_XO_CLK>, <&npucc NPU_CC_LLM_TEMP_CLK>,
++			 <&npucc NPU_CC_LLM_CURR_CLK>, <&npucc NPU_CC_DL_LLM_CLK>, <&npucc NPU_CC_ISENSE_CLK>,
++			 <&npucc NPU_CC_DPM_CLK>, <&npucc NPU_CC_DPM_XO_CLK>, <&npucc NPU_CC_DL_DPM_CLK>,
++			 <&npucc NPU_CC_RSC_XO_CLK>, <&npucc NPU_CC_DPM_TEMP_CLK>,
++			 <&npucc NPU_CC_CAL_HM0_DPM_IP_CLK>, <&npucc NPU_CC_CAL_HM1_DPM_IP_CLK>,
++			 <&npucc NPU_CC_S2P_CLK>, <&npucc NPU_CC_BWMON_CLK>,
++			 <&npucc NPU_CC_CAL_HM0_PERF_CNT_CLK>, <&npucc NPU_CC_CAL_HM1_PERF_CNT_CLK>,
++			 <&npucc NPU_CC_BTO_CORE_CLK>, <&npu_dspcc NPU_DSP_CORE_CLK_SRC>,
++			 <&gcc GCC_NPU_AXI_CLK>, <&gcc GCC_NPU_DMA_CLK>;
++		clock-names = "xo_clk", "npu_core_clk", "cal_hm0_clk", "cal_hm1_clk",
++			      "cal_hm0_cdc_clk", "cal_hm1_cdc_clk", "axi_clk", "ahb_clk", "dma_clk",
++			      "llm_clk", "llm_xo_clk", "llm_temp_clk", "llm_curr_clk", "dl_llm_clk", "isense_clk",
++			      "dpm_clk", "dpm_xo_clk", "dl_dpm_clk", "rsc_xo_clk", "dpm_temp_clk",
++			      "cal_hm0_dpm_ip_clk", "cal_hm1_dpm_ip_clk", "s2p_clk", "bwmon_clk",
++			      "cal_hm0_perf_cnt_clk", "cal_hm1_perf_cnt_clk", "bto_core_clk", "dsp_core_clk_src",
++			      "gcc_axi", "gcc_dma";
++		resets = <&npucc NPU_CC_DPM_TEMP_CLK_ARES>, <&npucc NPU_CC_LLM_CURR_CLK_ARES>,
++			 <&npucc NPU_CC_LLM_TEMP_CLK_ARES>;
++		reset-names = "dpm_temp_clk", "llm_curr_clk", "llm_temp_clk";
++		power-domains = <&npucc NPU_CORE_GDSC>, <&rpmhpd SM8250_CX>;
++		power-domain-names = "gdsc", "cx";
++		interconnects = <&compute_noc MASTER_NPU 0 &mc_virt SLAVE_EBI_CH0 0>,
++				<&gem_noc MASTER_AMPSS_M0 0 &config_noc SLAVE_NPU_CFG 0>;
++		interconnect-names = "npu-ddr", "cpu-cfg";
++		memory-region = <&npu_mem>;
++		qcom,qmp = <&aoss_qmp>;
++		firmware-name = "qcom/sm8250/Samsung/x1q/npu.mbn";
++		status = "okay";
++	};
++};
+-- 
+2.53.0
+

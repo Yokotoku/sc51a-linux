@@ -1,0 +1,46 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# SC-51A boot guard (Claude, 2026-11-23): automatic rollback for a trial recovery/boot image.
+# The LAN is on USB; a kernel that breaks USB/network makes the phone unreachable (Odin needed).
+# With a trial armed, every boot runs `run`: unless `confirm` comes within the deadline, the
+# known-good image is written back with x1q-flash and the phone reboots into it.
+#
+#   x1q-boot-guard arm <recovery|boot> <good-image> <good-sha256> [minutes]
+#        record the rollback target (armed BEFORE flashing the trial image; this is the approved
+#        rollback write). Default deadline 10 min.
+#   x1q-boot-guard run       (x1q-boot-guard.service, every boot) no-op unless armed
+#   x1q-boot-guard confirm   keep the trial image (disarm)
+#   x1q-boot-guard status
+# Loop protection: on the 3rd boot of an unconfirmed trial it rolls back immediately.
+# Limits: does not help if the trial kernel never reaches systemd or /srv does not mount.
+set -eu
+ST=/srv/flash/trial.env; LOG=/srv/claude/flash.log
+log() { echo "$(date -u +%FT%TZ) guard $*" | tee -a "$LOG"; logger -t x1q-boot-guard "$*"; }
+case "${1:-status}" in
+  arm)
+    L=${2:?label}; IMG=${3:?good image}; SHA=${4:?good sha256}; MIN=${5:-10}
+    case "$L" in recovery|boot) ;; *) echo "bad label" >&2; exit 2;; esac
+    [ "$(sha256sum "$IMG" | cut -d' ' -f1)" = "$SHA" ] || { echo "good image hash mismatch" >&2; exit 1; }
+    printf 'LABEL=%s\nGOOD_IMG=%s\nGOOD_SHA=%s\nMINUTES=%s\nBOOTS=0\n' "$L" "$IMG" "$SHA" "$MIN" > "$ST.tmp"
+    mv "$ST.tmp" "$ST"; sync; log "armed $L good=$IMG ($SHA) deadline=${MIN}min" ;;
+  confirm)
+    [ -f "$ST" ] && { rm -f "$ST"; sync; log "confirmed: trial kept, disarmed"; } || echo "not armed" ;;
+  status)
+    [ -f "$ST" ] && cat "$ST" || echo "not armed" ;;
+  run)
+    [ -f "$ST" ] || exit 0
+    . "$ST"; BOOTS=$((BOOTS + 1))
+    sed -i "s/^BOOTS=.*/BOOTS=$BOOTS/" "$ST"; sync
+    log "trial boot #$BOOTS; waiting ${MINUTES} min for confirm"
+    if [ "$BOOTS" -lt 3 ]; then
+      i=0; while [ $i -lt $((MINUTES * 6)) ]; do [ -f "$ST" ] || exit 0; sleep 10; i=$((i + 1)); done
+      [ -f "$ST" ] || exit 0
+    fi
+    log "no confirm (boot #$BOOTS): rolling back $LABEL to $GOOD_IMG"
+    if /usr/local/sbin/x1q-flash "$LABEL" "$GOOD_IMG" "$GOOD_SHA"; then
+      rm -f "$ST"; sync; log "rollback written; rebooting"; systemctl reboot
+    else
+      log "ROLLBACK WRITE FAILED; leaving armed"; exit 1
+    fi ;;
+  *) echo "usage: $0 arm|run|confirm|status" >&2; exit 2 ;;
+esac

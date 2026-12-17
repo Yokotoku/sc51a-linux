@@ -1,0 +1,570 @@
+#!/bin/busybox sh
+# SPDX-License-Identifier: MIT
+
+export PATH=/bin:/usr/bin:/usr/sbin:/sbin
+export HOME=/root
+umask 022
+
+OUT=/tmp/diag-s1.txt
+STAGELOG=/tmp/s2-stage.log
+STAGESAVE=/mnt/s2data/S2-INIT-STAGE.txt
+ROOT=/mnt/root
+UDC_NAME=none
+UDC_DIR=
+I2C_DEV=
+I2C_NAME=
+I2C_CMD=/sbin/i2c-cmd
+I2C_DUMP=/sbin/i2c-dump
+MUIC_BOOT=/tmp/v38-muic-boot.txt
+MUIC_PATH_LOG=/tmp/v38-muic-path.log
+MUIC_CMD_VAL=ERR
+PATH_FORCED=0
+
+log() {
+  if [ -w /dev/kmsg ]; then
+    echo "<6>$*" > /dev/kmsg 2>/dev/null
+  elif [ -w /dev/console ]; then
+    echo "$*" > /dev/console 2>/dev/null
+  fi
+}
+
+say() {
+  echo "$*" >>"$OUT"
+  log "$*"
+}
+
+stage() {
+  line="$(date -Is 2>/dev/null || busybox date -Is 2>/dev/null) $*"
+  echo "$line" >>"$STAGELOG" 2>/dev/null || :
+  log "S2-STAGE $*"
+  if [ -f "$STAGESAVE" ]; then
+    echo "$line" >>"$STAGESAVE" 2>/dev/null || :
+  fi
+}
+
+mount_stage() {
+  busybox mkdir -p /mnt/s2data 2>/dev/null || :
+  if busybox mount -t ext4 -o rw,noatime /dev/sda37 /mnt/s2data 2>/dev/null; then
+    echo "# S2 init stage $(date -Is 2>/dev/null)" >>"$STAGESAVE" 2>/dev/null || :
+    stage "data-mounted"
+  else
+    stage "data-mount-failed"
+  fi
+}
+
+step() {
+  label="$1"
+  shift
+  log "S1-STEP $label"
+  "$@" 2>/dev/null
+  log "S1-DONE $label rc=$?"
+}
+
+find_udc() {
+  n=0
+  while [ "$n" -lt 10 ]; do
+    for d in /sys/class/udc/*; do
+      [ -e "$d" ] || continue
+      UDC_DIR="$d"
+      UDC_NAME="${d##*/}"
+      return 0
+    done
+    n=$((n + 1))
+    sleep 1
+  done
+  UDC_NAME=none
+  UDC_DIR=
+  return 1
+}
+
+find_i2c() {
+  for d in /dev/i2c-*; do
+    [ -c "$d" ] || continue
+    n="${d##*/}"
+    name="$(busybox cat "/sys/class/i2c-dev/$n/name" 2>/dev/null)"
+    case "$name" in
+      *geni*|*Geni*|*GENI*|*980000*)
+        I2C_DEV="$d"
+        I2C_NAME="$name"
+        return 0
+        ;;
+    esac
+  done
+  for d in /dev/i2c-*; do
+    [ -c "$d" ] || continue
+    n="${d##*/}"
+    I2C_DEV="$d"
+    I2C_NAME="$(busybox cat "/sys/class/i2c-dev/$n/name" 2>/dev/null)"
+    return 0
+  done
+  return 1
+}
+
+wait_i2c() {
+  n=0
+  while [ "$n" -lt 20 ]; do
+    if find_i2c; then
+      log "V38-I2C-FOUND dev=$I2C_DEV name=$I2C_NAME"
+      return 0
+    fi
+    n=$((n + 1))
+    sleep 1
+  done
+  log 'V38-I2C-NONE'
+  return 1
+}
+
+i2c_present() {
+  addr="$1"
+  [ -n "$I2C_DEV" ] || return 1
+  out="$("$I2C_DUMP" "$I2C_DEV" "$addr" 0 0 2>&1)" || return 1
+  case "$out" in
+    *ERR*) return 1 ;;
+  esac
+  return 0
+}
+
+i2c_byte() {
+  reg="$1"
+  line="$("$I2C_DUMP" "$I2C_DEV" 0x25 "$reg" "$reg" 2>/dev/null | busybox tail -n 1)"
+  set -- $line
+  case "$1" in
+    [0-9a-f][0-9a-f]:) echo "${2:-ERR}" ;;
+    [0-9a-f][0-9a-f]) echo "$1" ;;
+    *) echo ERR ;;
+  esac
+}
+
+muic_cmd_read() {
+  opcode="$1"
+  out="$("$I2C_CMD" "$I2C_DEV" 0x25 read "$opcode" 1 2>&1)"
+  rc=$?
+  {
+    echo "V38-MUIC-CMD-READ opcode=$opcode rc=$rc"
+    echo "$out"
+  } >>"$MUIC_BOOT" 2>&1
+  MUIC_CMD_VAL=ERR
+  [ "$rc" -eq 0 ] || return 1
+  line="$(printf '%s\n' "$out" | busybox tail -n 1)"
+  set -- $line
+  [ "$1" = response: ] || return 1
+  MUIC_CMD_VAL="$3"
+  return 0
+}
+
+muic_path_fix() {
+  [ -n "$I2C_DEV" ] || return 1
+  [ -x "$I2C_CMD" ] || { log 'V38-MUIC-CMD-MISSING'; return 1; }
+  if ! muic_cmd_read 0x05; then
+    log 'V38-MUIC-PATH-READ-FAIL'
+    return 1
+  fi
+  before="$MUIC_CMD_VAL"
+  bc="$(i2c_byte 0x08)"
+  if [ "$before" = 09 ]; then
+    log "V38-MUIC-PATH-OK control1=$before bc_status=$bc"
+    echo "V38-MUIC-PATH-OK control1=$before bc_status=$bc" >>"$MUIC_PATH_LOG"
+    return 0
+  fi
+  case "$bc" in
+    81|82|83) ;;
+    *)
+      log "V38-MUIC-PATH-SKIP control1=$before bc_status=$bc reason=not-usb"
+      echo "V38-MUIC-PATH-SKIP control1=$before bc_status=$bc reason=not-usb" >>"$MUIC_PATH_LOG"
+      return 1
+      ;;
+  esac
+  out="$("$I2C_CMD" "$I2C_DEV" 0x25 write 0x06 0x09 2>&1)"
+  rc=$?
+  sleep 1
+  after=ERR
+  muic_cmd_read 0x05 && after="$MUIC_CMD_VAL"
+  [ "$rc" -eq 0 ] && PATH_FORCED=1
+  log "V38-MUIC-PATH-AFTER before=$before after=$after bc_status=$bc rc=$rc forced=$PATH_FORCED"
+  {
+    echo "V38-MUIC-PATH-AFTER before=$before after=$after bc_status=$bc rc=$rc forced=$PATH_FORCED"
+    echo "$out"
+  } >>"$MUIC_PATH_LOG" 2>&1
+}
+
+muic_boot_dump() {
+  : >"$MUIC_BOOT"
+  : >"$MUIC_PATH_LOG"
+  log 'V38-MUIC-BOOT-BEGIN'
+  if ! wait_i2c; then
+    log 'V38-MUIC-NO-I2C'
+    return 1
+  fi
+  {
+    echo "V38-I2C-DEV $I2C_DEV name=$I2C_NAME"
+    busybox ls -l /dev/i2c-* /sys/class/i2c-dev 2>&1
+  } >>"$MUIC_BOOT" 2>&1
+  if i2c_present 0x25; then
+    log 'V38-I2C-PRESENT muic addr=0x25'
+    "$I2C_DUMP" "$I2C_DEV" 0x25 0x00 0x51 >>"$MUIC_BOOT" 2>&1
+  else
+    log 'V38-I2C-ABSENT muic addr=0x25'
+  fi
+  muic_path_fix || :
+  log 'V38-MUIC-BOOT-END'
+  return 0
+}
+
+udc_state() {
+  busybox cat /sys/class/udc/*/state 2>/dev/null | busybox head -n 1
+}
+
+udc_speed() {
+  busybox cat /sys/class/udc/*/current_speed 2>/dev/null | busybox head -n 1
+}
+
+net_has_ip() {
+  ip addr show usb0 2>/dev/null | busybox grep -q 'inet 192.168.42.2/24'
+}
+
+net_up() {
+  n=0
+  while [ "$n" -lt 10 ]; do
+    [ -e /sys/class/net/usb0 ] && break
+    n=$((n + 1))
+    sleep 1
+  done
+  if [ -e /sys/class/net/usb0 ]; then
+    ip link set usb0 up 2>/dev/null || :
+    if ! net_has_ip; then
+      ip addr add 192.168.42.2/24 dev usb0 2>/dev/null || :
+    fi
+    log 'S1-NET-UP usb0=192.168.42.2/24 host=192.168.42.1/24'
+    return 0
+  fi
+  log 'S1-NET-MISSING usb0'
+  return 1
+}
+
+bind_udc() {
+  find_udc || { log 'S1-UDC-NONE'; return 1; }
+  log "S1-UDC $UDC_NAME"
+  if [ "$(busybox cat /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null)" != "$UDC_NAME" ]; then
+    echo "$UDC_NAME" > /sys/kernel/config/usb_gadget/g1/UDC || {
+      log 'S1-UDC-BIND-FAIL'
+      return 1
+    }
+  fi
+  log 'S1-UDC-BOUND'
+  net_up
+}
+
+setup_usb_gadget() {
+  G=/sys/kernel/config/usb_gadget/g1
+  log 'S1-GADGET-BEGIN'
+
+  busybox mkdir -p "$G" || { log 'S1-GADGET-MKDIR-FAIL'; return 1; }
+  cd "$G" || { log 'S1-GADGET-CD-FAIL'; return 1; }
+
+  echo 0x1d6b > idVendor
+  echo 0x0104 > idProduct
+  echo 0x0100 > bcdDevice
+  echo 0x0200 > bcdUSB
+
+  busybox mkdir -p strings/0x409
+  echo 'Samsung' > strings/0x409/manufacturer
+  echo 'SC-51A v38 USB SSH' > strings/0x409/product
+  echo 'sc51a-v32b-0001' > strings/0x409/serialnumber
+
+  busybox mkdir -p configs/c.1/strings/0x409
+  echo 'RNDIS+ACM+SSH' > configs/c.1/strings/0x409/configuration
+  echo 250 > configs/c.1/MaxPower
+
+  busybox mkdir -p functions/rndis.usb0
+  echo 02:00:00:00:00:02 > functions/rndis.usb0/dev_addr
+  echo 02:00:00:00:00:01 > functions/rndis.usb0/host_addr
+
+  busybox mkdir -p functions/acm.gs0
+
+  busybox ln -s functions/rndis.usb0 configs/c.1/rndis.usb0 2>/dev/null || :
+  busybox ln -s functions/acm.gs0 configs/c.1/acm.gs0 2>/dev/null || :
+
+  echo 1 > os_desc/use
+  echo 0xcd > os_desc/b_vendor_code
+  echo MSFT100 > os_desc/qw_sign
+  if [ -e functions/rndis.usb0/os_desc/interface.rndis/compatible_id ]; then
+    echo RNDIS > functions/rndis.usb0/os_desc/interface.rndis/compatible_id
+    echo 5162001 > functions/rndis.usb0/os_desc/interface.rndis/sub_compatible_id
+  fi
+  busybox ln -s configs/c.1 os_desc 2>/dev/null || :
+
+  bind_udc || return 1
+  return 0
+}
+
+start_dropbear() {
+  [ -x /usr/sbin/dropbear ] || { log 'S1-SSHD-MISSING'; return 1; }
+  # c48: images built with scripts/build-initramfs-base.sh carry no host key; make one for this boot
+  [ -r /etc/dropbear/dropbear_ed25519_host_key ] || [ ! -x /usr/bin/dropbearkey ] ||
+    /usr/bin/dropbearkey -t ed25519 -f /etc/dropbear/dropbear_ed25519_host_key >/dev/null 2>&1
+  [ -r /etc/dropbear/dropbear_ed25519_host_key ] || { log 'S1-SSHD-NO-HOSTKEY'; return 1; }
+  rm -f /tmp/dropbear.pid
+  /usr/sbin/dropbear -E -r /etc/dropbear/dropbear_ed25519_host_key -p 22 -s -P /tmp/dropbear.pid >/tmp/dropbear.log 2>&1 &
+  sleep 1
+  pid="$(busybox cat /tmp/dropbear.pid 2>/dev/null)"
+  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+    log "S1-SSHD-START pid=$pid port=22 user=root auth=pubkey"
+    return 0
+  fi
+  log 'S1-SSHD-FAIL'
+  busybox tail -n 8 /tmp/dropbear.log 2>/dev/null | while IFS= read -r line; do
+    log "S1-SSHD-LOG $line"
+  done
+  return 1
+}
+
+sshd_listening() {
+  busybox grep -q ':0016 ' /proc/net/tcp 2>/dev/null && return 0
+  busybox grep -q ':0016 ' /proc/net/tcp6 2>/dev/null
+}
+
+sshd_watch() {
+  ready=0
+  sleep 5
+  while :; do
+    if sshd_listening; then
+      if [ "$ready" -eq 0 ]; then
+        log 'S1-SSHD-READY port=22 user=root auth=pubkey'
+        ready=1
+      fi
+    else
+      ready=0
+      log 'S1-SSHD-RESTART'
+      pids="$(busybox pidof dropbear 2>/dev/null)"
+      [ -n "$pids" ] && kill $pids 2>/dev/null
+      sleep 1
+      start_dropbear || :
+    fi
+    sleep 5
+  done
+}
+
+net_watch() {
+  while :; do
+    if [ -e /sys/class/net/usb0 ]; then
+      ip link set usb0 up 2>/dev/null || :
+      if ! net_has_ip; then
+        ip addr add 192.168.42.2/24 dev usb0 2>/dev/null || :
+        if net_has_ip; then
+          log 'S1-NET-READD usb0=192.168.42.2/24 host=192.168.42.1/24'
+        fi
+      fi
+    fi
+    sleep 2
+  done
+}
+
+bind_watch() {
+  while :; do
+    if [ -d /sys/kernel/config/usb_gadget/g1 ]; then
+      cur="$(busybox cat /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null)"
+      if [ -z "$cur" ]; then
+        if find_udc; then
+          if echo "$UDC_NAME" > /sys/kernel/config/usb_gadget/g1/UDC 2>/dev/null; then
+            log "S1-UDC-BOUND $UDC_NAME"
+            net_up || :
+          fi
+        fi
+      fi
+    fi
+    sleep 2
+  done
+}
+
+attach_watch() {
+  was=0
+  while :; do
+    if [ "$(udc_state)" = configured ]; then
+      if [ "$was" -eq 0 ]; then
+        log "S1-ATTACH-OK state=configured speed=$(udc_speed)"
+        was=1
+      fi
+    else
+      if [ "$was" -eq 1 ]; then
+        log "S1-ATTACH-LOST state=$(udc_state)"
+      fi
+      was=0
+    fi
+    sleep 2
+  done
+}
+
+start_acm_loop() {
+  (
+    n=0
+    while :; do
+      n=$((n + 1))
+      if [ -c /dev/ttyGS0 ]; then
+        if [ "$n" -le 5 ]; then
+          log "S1-ACM-SHELL-START n=$n ttyGS0"
+        fi
+        sh -c 'exec sh </dev/ttyGS0 >/dev/ttyGS0 2>&1'
+        if [ "$n" -le 5 ]; then
+          log "S1-ACM-SHELL-EXIT n=$n"
+        fi
+      fi
+      sleep 2
+    done
+  ) &
+}
+
+run_rootfs_fsck() {
+  dev="$1"
+  log "S1-ROOTFS-FSCK-BEGIN $dev"
+  if [ ! -x /sbin/e2fsck ]; then
+    log "S1-ROOTFS-FSCK-MISSING $dev"
+    return 1
+  fi
+  LC_ALL=C /sbin/e2fsck -p "$dev" >/tmp/e2fsck-rootfs.log 2>&1
+  rc=$?
+  while IFS= read -r line; do
+    log "S1-ROOTFS-FSCK $line"
+  done </tmp/e2fsck-rootfs.log
+  case "$rc" in
+    0) log "S1-ROOTFS-FSCK-OK $dev"; return 0 ;;
+    1) log "S1-ROOTFS-FSCK-FIXED $dev"; return 0 ;;
+    *) log "S1-ROOTFS-FSCK-FAIL rc=$rc $dev"; return 1 ;;
+  esac
+}
+
+try_rootfs() {
+  n=0
+  while [ "$n" -lt 180 ]; do
+    dev="$(busybox findfs LABEL=sc51a-root 2>/dev/null || true)"
+    if [ -z "$dev" ] && [ -b /dev/sda29 ]; then
+      dev=/dev/sda29
+    fi
+    if [ -n "$dev" ] && [ -b "$dev" ]; then
+      log "S1-ROOTFS-DEV $dev"
+      if ! run_rootfs_fsck "$dev"; then
+        return 1
+      fi
+      busybox mkdir -p "$ROOT"
+      if mount -t ext4 -o rw,noatime "$dev" "$ROOT" 2>/dev/null; then
+        log "S1-ROOTFS-MOUNT-OK $dev"
+        # c36 (2026-11-29, journal #75): repair the merged-/usr symlinks. A tar extracted with a
+        # top-level "lib/" over / replaced the symlink /lib -> usr/lib by a real directory, and no
+        # program could start any more (the ELF loader is /lib/ld-linux-aarch64.so.1).
+        for d in lib bin sbin; do
+          if [ -d "$ROOT/$d" ] && [ ! -L "$ROOT/$d" ] && [ -d "$ROOT/usr/$d" ]; then
+            log "C36-$d-NOT-SYMLINK: repairing"
+            if busybox mv "$ROOT/$d" "$ROOT/$d.broken-c36" && busybox ln -s "usr/$d" "$ROOT/$d"; then
+              log "C36-$d-REPAIRED (old directory kept as /$d.broken-c36)"
+            else
+              log "C36-$d-REPAIR-FAIL"
+            fi
+          fi
+        done
+        if [ ! -x "$ROOT/sbin/init" ]; then
+          log 'S1-ROOTFS-NO-INIT'
+          busybox umount "$ROOT" 2>/dev/null || :
+          return 1
+        fi
+        # c16: release /dev/sda37 (/srv) before switch_root. init-v50 left it
+        # mounted at /mnt/s2data inside the initramfs, which became an
+        # invisible mount after switch_root: systemd-fsck for /srv always
+        # failed ("in use") and /srv was never cleanly unmounted at shutdown
+        # (ext4 "recovery complete" on every boot).
+        stage "switch-root $dev"
+        busybox sync
+        if busybox umount /mnt/s2data 2>/dev/null; then
+          log 'S1-S2DATA-UMOUNT-OK'
+        else
+          log 'S1-S2DATA-UMOUNT-FAIL'
+        fi
+        busybox mkdir -p "$ROOT/dev" "$ROOT/proc" "$ROOT/sys" "$ROOT/run"
+        if ! mount -o move /dev "$ROOT/dev"; then
+          log 'S1-MOVE-DEV-FAIL'
+          busybox umount "$ROOT" 2>/dev/null || :
+          return 1
+        fi
+        if ! mount -o move /proc "$ROOT/proc"; then
+          log 'S1-MOVE-PROC-FAIL'
+          busybox umount "$ROOT" 2>/dev/null || :
+          return 1
+        fi
+        if ! mount -o move /sys "$ROOT/sys"; then
+          log 'S1-MOVE-SYS-FAIL'
+          busybox umount "$ROOT" 2>/dev/null || :
+          return 1
+        fi
+        if ! mount -o move /run "$ROOT/run"; then
+          log 'S1-MOVE-RUN-FAIL'
+          busybox umount "$ROOT" 2>/dev/null || :
+          return 1
+        fi
+        say "S1-SWITCH_ROOT $dev"
+        exec busybox switch_root "$ROOT" /sbin/init
+      fi
+      log "S1-ROOTFS-MOUNT-FAIL $dev"
+      return 1
+    fi
+    n=$((n + 1))
+    sleep 1
+  done
+  log 'S1-ROOTFS-TIMEOUT'
+  return 1
+}
+
+step mount-proc mount -t proc proc /proc
+step mount-sysfs mount -t sysfs sysfs /sys
+step mount-devtmpfs mount -t devtmpfs devtmpfs /dev
+step mkdir-dirs busybox mkdir -p /dev/pts /dev/shm /tmp /run /root /var/log /sys/kernel/config /sys/kernel/debug "$ROOT"
+
+stage "init-start"
+mount_stage
+log 'S1-BUILD 2026-12-12 init-c48'
+stage "build-marker"
+log "S1-DEV kmsg=$([ -e /dev/kmsg ] && echo yes || echo no) console=$([ -e /dev/console ] && echo yes || echo no) tty0=$([ -e /dev/tty0 ] && echo yes || echo no)"
+step mount-devpts mount -t devpts devpts /dev/pts
+step mount-tmp mount -t tmpfs tmpfs /tmp
+step mount-run mount -t tmpfs tmpfs /run
+step mount-configfs mount -t configfs configfs /sys/kernel/config
+step mount-debugfs mount -t debugfs debugfs /sys/kernel/debug
+stage "filesystems-ready"
+
+if [ ! -e /dev/ptmx ]; then
+  busybox ln -s pts/ptmx /dev/ptmx 2>/dev/null || :
+fi
+
+stage "before-muic"
+muic_boot_dump || :
+stage "after-muic"
+setup_usb_gadget || log 'S1-GADGET-SETUP-FAIL'
+stage "after-gadget"
+
+stage "before-rootfs"
+if try_rootfs; then
+  stage "rootfs-returned-ok"
+else
+  stage "rootfs-returned-fail"
+fi
+
+# c48: the kernel starts the hardware watchdog at probe (qcom_wdt.start_at_probe=1) and stops petting it
+# watchdog.open_timeout seconds after boot unless somebody opens it. Normally that is systemd. Here the rootfs
+# could not be started: keep the rescue shell alive instead of resetting (a kernel hang still resets after 30 s).
+if [ -c /dev/watchdog0 ]; then
+  busybox watchdog -T 30 -t 10 /dev/watchdog0 && log 'C48-WATCHDOG petted by the rescue init'
+fi
+
+start_dropbear || :
+start_acm_loop
+
+net_watch &
+bind_watch &
+sshd_watch &
+attach_watch &
+
+n=0
+while :; do
+  n=$((n + 1))
+  ipstate=no
+  net_has_ip && ipstate=yes
+  log "HB-S1 $n uptime=$(busybox cat /proc/uptime) state=$(udc_state) speed=$(udc_speed) usb0=$(busybox cat /sys/class/net/usb0/operstate 2>/dev/null || echo missing) ip=$ipstate sshd=$(busybox pidof dropbear 2>/dev/null)"
+  sleep 30
+done

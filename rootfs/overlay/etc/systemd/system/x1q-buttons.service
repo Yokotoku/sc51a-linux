@@ -1,0 +1,11 @@
+[Unit]
+Description=SC-51A: power/volume key short press shows a status page on the screen for 60 s
+After=x1q-screen-off.timer
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/sbin/x1q-buttons
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,35 @@
+From 338ad4178f8302fa96c84712d118db87bb7d2fcd Mon Sep 17 00:00:00 2001
+From: Yokotoku <Yokotoku@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 23:53:35 +0900
+Subject: [PATCH] x1q: dts: enable the video codec (venus/iris) with the stock
+ Samsung venus firmware (c40)
+
+---
+ arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts b/arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts
+index 0a6ef6d3c..610beca88 100644
+--- a/arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts
+@@ -65,6 +65,17 @@ &cdsp {
+ 	status = "okay";
+ };
+ 
++/*
++ * Video codec (Venus / "iris" driver, VPU 1.0). Claude c40, 2026-12-04 (docs/dsp-npu.md §8): the firmware is the
++ * stock Samsung-signed venus image from this phone's apnhlos partition (VIDEO.VPU.1.0-00102), squashed into one
++ * .mbn. It is loaded through TrustZone (PAS) into video_mem (0x86e00000, 5 MB, sm8250.dtsi). The iris module
++ * is blacklisted at boot on the rootfs (/etc/modprobe.d/x1q-dsp.conf) and loaded by hand for the test.
++ */
++&venus {
++	firmware-name = "qcom/sm8250/Samsung/x1q/venus.mbn";
++	status = "okay";
++};
++
+ &slpi {
+ 	firmware-name = "qcom/sm8250/Samsung/x1q/slpi.mbn";
+ 	status = "okay";
+-- 
+2.53.0
+

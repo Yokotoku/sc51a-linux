@@ -1,0 +1,15 @@
+[Unit]
+Description=SC-51A CPU frequency cap by battery temperature (down >=35 C, up <=33 C, all-min >=38 C)
+After=local-fs.target srv.mount
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/x1q-thermal-guard
+# TERM -> caps restored to the hardware max.
+KillSignal=SIGTERM
+TimeoutStopSec=20
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

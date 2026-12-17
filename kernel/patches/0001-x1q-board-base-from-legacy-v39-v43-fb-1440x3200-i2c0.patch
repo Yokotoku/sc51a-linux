@@ -1,0 +1,170 @@
+From 29659e84aad72d2678483cae47cf984170f3e6c5 Mon Sep 17 00:00:00 2001
+From: Yokotoku <Yokotoku@users.noreply.github.com>
+Date: Fri, 20 Nov 2026 16:33:45 +0900
+Subject: [PATCH 1/5] x1q: board base from legacy v39-v43 (fb 1440x3200, i2c0,
+ dwc3 host, HS-only)
+
+Imported from dist/x1q-linux-v50-pon-notifier/kernel (previous agent).
+Not re-verified by Claude; see claude/docs/status.md.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../boot/dts/qcom/sm8250-samsung-common.dtsi  |  2 +-
+ .../boot/dts/qcom/sm8250-samsung-x1q.dts      | 19 +++++++++++
+ drivers/usb/dwc3/core.c                       | 14 +++++++-
+ drivers/usb/dwc3/dwc3-qcom-legacy.c           | 33 ++++++++++++++++---
+ 4 files changed, 61 insertions(+), 7 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8250-samsung-common.dtsi b/arch/arm64/boot/dts/qcom/sm8250-samsung-common.dtsi
+index ef7ea4f72..d609c857e 100644
+--- a/arch/arm64/boot/dts/qcom/sm8250-samsung-common.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm8250-samsung-common.dtsi
+@@ -171,7 +171,7 @@ &usb_1 {
+ };
+ 
+ &usb_1_dwc3 {
+-	dr_mode = "peripheral";
++	dr_mode = "host";
+ 	maximum-speed = "high-speed";
+ 	/* Remove USB3 phy */
+ 	phys = <&usb_1_hsphy>;
+diff --git a/arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts b/arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts
+index d6aeb5af2..f1d56c240 100644
+--- a/arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts
+@@ -24,3 +24,22 @@ &slpi {
+ 	firmware-name = "qcom/sm8250/Samsung/x1q/slpi.mbn";
+ 	status = "okay";
+ };
++
++&framebuffer {
++	width = <1440>;
++	height = <3200>;
++	stride = <(1440 * 4)>;
++	format = "x8r8g8b8";
++};
++
++&gpi_dma0 {
++	status = "okay";
++};
++
++&qupv3_id_0 {
++	status = "okay";
++};
++
++&i2c0 {
++	status = "okay";
++};
+diff --git a/drivers/usb/dwc3/core.c b/drivers/usb/dwc3/core.c
+index ceb49f2f8..e6d9f3544 100644
+--- a/drivers/usb/dwc3/core.c
++++ b/drivers/usb/dwc3/core.c
+@@ -1600,7 +1600,7 @@ static int dwc3_core_get_phy(struct dwc3 *dwc)
+ 		if (dwc->num_usb3_ports == 1)
+ 			snprintf(phy_name, sizeof(phy_name), "usb3-phy");
+ 		else
+-			snprintf(phy_name, sizeof(phy_name), "usb3-%u", i);
++			snprintf(phy_name, sizeof(phy_name),  "usb3-%u", i);
+ 
+ 		dwc->usb3_generic_phy[i] = devm_phy_get(dev, phy_name);
+ 		if (IS_ERR(dwc->usb3_generic_phy[i])) {
+@@ -1613,6 +1613,18 @@ static int dwc3_core_get_phy(struct dwc3 *dwc)
+ 		}
+ 	}
+ 
++	/*
++	 * The stock SC-51A dtbo overlays maximum-speed = "super-speed" onto the
++	 * dwc3 child. This board has no USB3 PHY in the mainline DTB, so limit
++	 * the controller to high-speed instead of advertising an unusable SS
++	 * link.
++	 */
++	if (dwc->maximum_speed > USB_SPEED_HIGH && !dwc->usb3_phy &&
++	    (!dwc->num_usb3_ports || !dwc->usb3_generic_phy[0])) {
++		dev_info(dev, "no USB3 PHY, limiting maximum-speed to high-speed\n");
++		dwc->maximum_speed = USB_SPEED_HIGH;
++	}
++
+ 	return 0;
+ }
+ 
+diff --git a/drivers/usb/dwc3/dwc3-qcom-legacy.c b/drivers/usb/dwc3/dwc3-qcom-legacy.c
+index d3fad0fcf..5f57d244b 100644
+--- a/drivers/usb/dwc3/dwc3-qcom-legacy.c
++++ b/drivers/usb/dwc3/dwc3-qcom-legacy.c
+@@ -165,9 +165,12 @@ static int dwc3_qcom_register_extcon(struct dwc3_qcom *qcom)
+ 		return 0;
+ 
+ 	qcom->edev = extcon_get_edev_by_phandle(dev, 0);
+-	if (IS_ERR(qcom->edev))
+-		return dev_err_probe(dev, PTR_ERR(qcom->edev),
+-				     "Failed to get extcon\n");
++	if (IS_ERR(qcom->edev)) {
++		dev_info(dev, "extcon unavailable (%ld), continuing without it\n",
++			 PTR_ERR(qcom->edev));
++		qcom->edev = NULL;
++		return 0;
++	}
+ 
+ 	qcom->vbus_nb.notifier_call = dwc3_qcom_vbus_notifier;
+ 
+@@ -209,6 +212,9 @@ static int dwc3_qcom_interconnect_enable(struct dwc3_qcom *qcom)
+ {
+ 	int ret;
+ 
++	if (!qcom->icc_path_ddr || !qcom->icc_path_apps)
++		return 0;
++
+ 	ret = icc_enable(qcom->icc_path_ddr);
+ 	if (ret)
+ 		return ret;
+@@ -224,6 +230,9 @@ static int dwc3_qcom_interconnect_disable(struct dwc3_qcom *qcom)
+ {
+ 	int ret;
+ 
++	if (!qcom->icc_path_ddr || !qcom->icc_path_apps)
++		return 0;
++
+ 	ret = icc_disable(qcom->icc_path_ddr);
+ 	if (ret)
+ 		return ret;
+@@ -249,12 +258,24 @@ static int dwc3_qcom_interconnect_init(struct dwc3_qcom *qcom)
+ 
+ 	qcom->icc_path_ddr = of_icc_get(dev, "usb-ddr");
+ 	if (IS_ERR(qcom->icc_path_ddr)) {
++		if (PTR_ERR(qcom->icc_path_ddr) == -ENODEV) {
++			qcom->icc_path_ddr = NULL;
++			dev_info(dev, "no usb-ddr interconnect path; continuing without it\n");
++			return 0;
++		}
+ 		return dev_err_probe(dev, PTR_ERR(qcom->icc_path_ddr),
+ 				     "failed to get usb-ddr path\n");
+ 	}
+ 
+ 	qcom->icc_path_apps = of_icc_get(dev, "apps-usb");
+ 	if (IS_ERR(qcom->icc_path_apps)) {
++		if (PTR_ERR(qcom->icc_path_apps) == -ENODEV) {
++			qcom->icc_path_apps = NULL;
++			icc_put(qcom->icc_path_ddr);
++			qcom->icc_path_ddr = NULL;
++			dev_info(dev, "no apps-usb interconnect path; continuing without it\n");
++			return 0;
++		}
+ 		ret = dev_err_probe(dev, PTR_ERR(qcom->icc_path_apps),
+ 				    "failed to get apps-usb path\n");
+ 		goto put_path_ddr;
+@@ -296,8 +317,10 @@ static int dwc3_qcom_interconnect_init(struct dwc3_qcom *qcom)
+  */
+ static void dwc3_qcom_interconnect_exit(struct dwc3_qcom *qcom)
+ {
+-	icc_put(qcom->icc_path_ddr);
+-	icc_put(qcom->icc_path_apps);
++	if (qcom->icc_path_ddr)
++		icc_put(qcom->icc_path_ddr);
++	if (qcom->icc_path_apps)
++		icc_put(qcom->icc_path_apps);
+ }
+ 
+ /* Only usable in contexts where the role can not change. */
+-- 
+2.53.0
+

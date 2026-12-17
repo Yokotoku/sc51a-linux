@@ -1,0 +1,107 @@
+From 7bdd27b940a8eec1bf72e95915af9814aef5e894 Mon Sep 17 00:00:00 2001
+From: Yokotoku <Yokotoku@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 11:53:59 +0900
+Subject: [PATCH] x1q: fastrpc: INIT_MMAP fallback when the DSP lacks
+ INIT_MEM_MAP; x1q_dma_coherent parameter (stock DT marks the CBs coherent)
+
+---
+ drivers/misc/fastrpc.c | 48 ++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 48 insertions(+)
+
+diff --git a/drivers/misc/fastrpc.c b/drivers/misc/fastrpc.c
+index d7a9e12f5..3946b2b4a 100644
+--- a/drivers/misc/fastrpc.c
++++ b/drivers/misc/fastrpc.c
+@@ -223,6 +223,7 @@ struct fastrpc_map {
+ 	u64 len;
+ 	u64 raddr;
+ 	u32 attr;
++	bool legacy_mmap;	/* mapped with INIT_MMAP (DSP without INIT_MEM_MAP), unmap with INIT_MUNMAP */
+ 	struct kref refcount;
+ };
+ 
+@@ -2058,6 +2059,18 @@ static int fastrpc_req_mem_unmap_impl(struct fastrpc_user *fl, struct fastrpc_me
+ 		return -EINVAL;
+ 	}
+ 
++	if (map->legacy_mmap) {
++		struct fastrpc_munmap_req_msg ureq = {
++			.client_id = fl->client_id, .vaddr = map->raddr, .size = map->len,
++		};
++
++		args[0].ptr = (u64) (uintptr_t) &ureq;
++		args[0].length = sizeof(ureq);
++		sc = FASTRPC_SCALARS(FASTRPC_RMID_INIT_MUNMAP, 1, 0);
++		err = fastrpc_internal_invoke(fl, true, FASTRPC_INIT_HANDLE, sc, &args[0]);
++		goto unmapped;
++	}
++
+ 	req_msg.client_id = fl->client_id;
+ 	req_msg.len = map->len;
+ 	req_msg.vaddrin = map->raddr;
+@@ -2069,6 +2082,7 @@ static int fastrpc_req_mem_unmap_impl(struct fastrpc_user *fl, struct fastrpc_me
+ 	sc = FASTRPC_SCALARS(FASTRPC_RMID_INIT_MEM_UNMAP, 1, 0);
+ 	err = fastrpc_internal_invoke(fl, true, FASTRPC_INIT_HANDLE, sc,
+ 				      &args[0]);
++unmapped:
+ 	if (err) {
+ 		dev_err(dev, "unmmap\tpt fd = %d, 0x%09llx error\n",  map->fd, map->raddr);
+ 		return err;
+@@ -2137,6 +2151,26 @@ static int fastrpc_req_mem_map(struct fastrpc_user *fl, char __user *argp)
+ 
+ 	sc = FASTRPC_SCALARS(FASTRPC_RMID_INIT_MEM_MAP, 3, 1);
+ 	err = fastrpc_internal_invoke(fl, true, FASTRPC_INIT_HANDLE, sc, &args[0]);
++	/*
++	 * SC-51A (x1q, SM8250, Samsung cDSP firmware): the DSP answers INIT_MEM_MAP with AEE_EUNSUPPORTED (0x14, as
++	 * 0x80000414 with the DSP error offset). Older DSPs map a buffer with INIT_MMAP (fd-less: flags, vaddr, pages),
++	 * as the downstream adsprpc driver does for an fd map. Fall back to it; the unmap then uses INIT_MUNMAP.
++	 */
++	if (err == 20 || err == (int)0x80000414) {
++		struct fastrpc_mmap_req_msg mreq = {
++			.client_id = fl->client_id, .flags = req.flags, .vaddr = req.vaddrin, .num = sizeof(pages),
++		};
++
++		args[0].ptr = (u64) (uintptr_t) &mreq;
++		args[0].length = sizeof(mreq);
++		args[2].ptr = (u64) (uintptr_t) &rsp_msg;
++		args[2].length = sizeof(rsp_msg);
++		sc = FASTRPC_SCALARS(FASTRPC_RMID_INIT_MMAP, 2, 1);
++		err = fastrpc_internal_invoke(fl, true, FASTRPC_INIT_HANDLE, sc, &args[0]);
++		if (!err)
++			map->legacy_mmap = true;
++		dev_info_once(dev, "x1q: DSP has no INIT_MEM_MAP, mapping with INIT_MMAP (%d)\n", err);
++	}
+ 	if (err) {
+ 		dev_err(dev, "mem mmap error, fd %d, vaddr %llx, size %lld\n",
+ 			req.fd, req.vaddrin, map->len);
+@@ -2221,6 +2255,16 @@ static const struct file_operations fastrpc_fops = {
+ 	.compat_ioctl = fastrpc_device_ioctl,
+ };
+ 
++/*
++ * SC-51A (x1q): the stock (Samsung/Qualcomm kona) DT marks every FastRPC context bank dma-coherent; mainline's
++ * sm8250.dtsi does not. Without it the SMMU maps the buffers non-cacheable while the CPU writes them through its
++ * cache, and the DSP reads stale data (random handles and fds in the reverse calls, journal #127). For testing
++ * without a new DT: fastrpc.x1q_dma_coherent=1 marks the context banks coherent at probe.
++ */
++static bool x1q_dma_coherent;
++module_param(x1q_dma_coherent, bool, 0444);
++MODULE_PARM_DESC(x1q_dma_coherent, "SC-51A: treat the FastRPC context banks as dma-coherent (as the stock DT does)");
++
+ static int fastrpc_cb_probe(struct platform_device *pdev)
+ {
+ 	struct fastrpc_channel_ctx *cctx;
+@@ -2248,6 +2292,10 @@ static int fastrpc_cb_probe(struct platform_device *pdev)
+ 	sess->used = false;
+ 	sess->valid = true;
+ 	sess->dev = dev;
++	if (x1q_dma_coherent && !dev_dma_coherent(dev)) {
++		dev_set_dma_coherent(dev);
++		dev_info(dev, "x1q: marked dma-coherent\n");
++	}
+ 	dev_set_drvdata(dev, sess);
+ 
+ 	if (cctx->domain_id == CDSP_DOMAIN_ID)
+-- 
+2.53.0
+

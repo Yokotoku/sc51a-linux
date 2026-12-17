@@ -1,0 +1,2 @@
+Device tree blob built from mainline Linux for Samsung Galaxy S20 5G (x1q / SC-51A).
+Source: arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts (an early version of kernel/patches/0001)

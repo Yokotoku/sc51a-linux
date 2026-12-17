@@ -1,0 +1,11 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# SC-51A: start the battery charge controller in ACTIVE mode with a per-boot log.
+# Policy lives in /usr/local/lib/x1q/charge-ctl.sh (claude/tools/charge-ctl.sh):
+#   never full charge: stop at SOC 50 %, resume at 35 %; 10..35 C (resume <= 32 C);
+#   VCELL hard stop 3.90 V; CV 4.00 V, CC 300 mA re-applied every boot.
+# Tools: /usr/local/lib/x1q/{i2c-read-words,chg-write} (claude/tools/i2c/*.c).
+L=/srv/claude/charge
+mkdir -p "$L"
+B=$(cut -c1-8 /proc/sys/kernel/random/boot_id)
+exec /bin/sh /usr/local/lib/x1q/charge-ctl.sh "$L/active-$B.log" 30 active /usr/local/lib/x1q

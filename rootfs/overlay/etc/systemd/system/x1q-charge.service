@@ -1,0 +1,18 @@
+[Unit]
+Description=SC-51A battery charge controller (35-50 %%, <=35 C, CV 4.00 V, CC 300 mA)
+After=local-fs.target
+# Logs go to /srv. If /srv is not mounted the controller does not run and charging stays
+# off (the charger watchdog also stops charging when nobody kicks it).
+RequiresMountsFor=/srv
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/x1q-charge
+# TERM -> the script sets CHG_EN=0 before exiting.
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target

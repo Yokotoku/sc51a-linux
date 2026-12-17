@@ -1,0 +1,42 @@
+From b2714f3c08cda7dca185b547cb7eee52029049c4 Mon Sep 17 00:00:00 2001
+From: Yokotoku <Yokotoku@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 14:29:24 +0900
+Subject: [PATCH 27/27] x1q: watchdog: qcom-wdt: start_at_probe parameter to
+ cover hangs before systemd (c48)
+
+---
+ drivers/watchdog/qcom-wdt.c | 11 ++++++++++-
+ 1 file changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/watchdog/qcom-wdt.c b/drivers/watchdog/qcom-wdt.c
+index 49bd04841..746b429e9 100644
+--- a/drivers/watchdog/qcom-wdt.c
++++ b/drivers/watchdog/qcom-wdt.c
+@@ -13,6 +13,15 @@
+ #include <linux/platform_device.h>
+ #include <linux/watchdog.h>
+ 
++/*
++ * x1q: start the watchdog at probe, so that a hang before userspace opens /dev/watchdog0 (late kernel init, the
++ * initramfs, early systemd) also ends in a reset. The watchdog core pets it until then, for at most
++ * watchdog.open_timeout seconds (0 = for ever, i.e. only hard hangs are caught).
++ */
++static bool start_at_probe;
++module_param(start_at_probe, bool, 0444);
++MODULE_PARM_DESC(start_at_probe, "Start the watchdog at probe (default: false)");
++
+ enum wdt_reg {
+ 	WDT_RST,
+ 	WDT_EN,
+@@ -328,7 +337,7 @@ static int qcom_wdt_probe(struct platform_device *pdev)
+ 	 * might use different ones and set running bit
+ 	 * to inform the WDT subsystem to ping the WDT
+ 	 */
+-	if (qcom_wdt_is_running(&wdt->wdd)) {
++	if (qcom_wdt_is_running(&wdt->wdd) || start_at_probe) {
+ 		qcom_wdt_start(&wdt->wdd);
+ 		set_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
+ 	}
+-- 
+2.53.0
+

@@ -1,0 +1,44 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# SC-51A wall-clock keeper (Claude). The PM8150 RTC is read-only for Linux (no
+# allow-set-time) but keeps counting while the phone is off (raw value ~1970).
+# We store OFFSET = wall_time - rtc and restore wall_time = rtc + OFFSET at boot.
+#   x1q-clock set <epoch>   set the system clock (e.g. from the PC) and save the offset
+#   x1q-clock save          save the offset from the current (assumed correct) system clock
+#   x1q-clock save-if-synced  save only if systemd-timesyncd reports NTP sync (run by x1q-clock-save.timer)
+#   x1q-clock restore       at boot: apply the saved offset (skipped if the RTC went backwards)
+# NTP (systemd-timesyncd, 2026-11-22) keeps the clock right while online; this keeps it right
+# across power-off and boots without network. If the RTC ever holds a real epoch (it was written,
+# e.g. by the kernel's RTC_SYSTOHC), restore uses it directly.
+#   x1q-clock status
+# The RTC counter restarts from 0 when the battery is disconnected (2026-12-04, journal #111): the saved offset
+# is then wrong, and "rtc went backwards" misses it once the new counter passes rtc_at_save (seen: rtc 929 vs
+# 928 -> the clock was set 9.5 h back). So restore never moves the clock backwards: at that point systemd has
+# already set it to /var/lib/systemd/timesync/clock (last NTP sync / shutdown), a lower bound of the real time.
+set -eu
+RTC=/sys/class/rtc/rtc0/since_epoch
+ST=${X1Q_CLOCK_STATE:-/var/lib/x1q/clock}; DRY=${X1Q_CLOCK_DRY:-}   # env: tests only
+rtc() { cat "$RTC"; }
+save() {
+  mkdir -p "${ST%/*}"; r=$(rtc); w=$(date +%s)
+  printf 'offset=%s\nrtc_at_save=%s\nwall_at_save=%s\n' $((w - r)) "$r" "$w" > "$ST.tmp" && mv "$ST.tmp" "$ST"; sync
+  logger -t x1q-clock "saved offset=$((w - r)) rtc=$r wall=$w"
+}
+case "${1:-status}" in
+  set) date -s "@${2:?epoch}" >/dev/null; save ;;
+  save) save ;;
+  save-if-synced) [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" = yes ] && save || logger -t x1q-clock "not NTP-synced; offset not saved" ;;
+  restore)
+    [ -r "$ST" ] && [ -r "$RTC" ] || { logger -t x1q-clock "no state or rtc; not restoring"; exit 0; }
+    r=$(rtc)
+    if [ "$r" -ge 1600000000 ]; then date -s "@$r" >/dev/null; logger -t x1q-clock "rtc holds a real epoch ($r); used it directly"; exit 0; fi
+    . "$ST"
+    if [ "$r" -lt "$rtc_at_save" ]; then logger -t x1q-clock "rtc went backwards ($r < $rtc_at_save); not restoring"; exit 0; fi
+    now=$(date +%s)
+    if [ $((r + offset)) -lt "$now" ]; then logger -t x1q-clock "restore would move the clock back ($((r + offset)) < $now; rtc reset by a battery disconnect?); not restoring"; exit 0; fi
+    [ -n "$DRY" ] && { echo "dry: would set $((r + offset))"; exit 0; }
+    date -s "@$((r + offset))" >/dev/null
+    logger -t x1q-clock "restored wall=$((r + offset)) (rtc=$r offset=$offset, $((r - rtc_at_save)) s since save)" ;;
+  status) echo "system=$(date -u +%FT%TZ) rtc=$(rtc 2>/dev/null || echo NA)"; [ -r "$ST" ] && cat "$ST" || echo "no saved offset" ;;
+  *) echo "usage: $0 {set EPOCH|save|save-if-synced|restore|status}" >&2; exit 2 ;;
+esac

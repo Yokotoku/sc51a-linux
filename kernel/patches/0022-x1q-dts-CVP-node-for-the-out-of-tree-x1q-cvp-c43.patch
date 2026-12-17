@@ -1,0 +1,48 @@
+From bf5c9560538f5956abae2658999e44cff76adc13 Mon Sep 17 00:00:00 2001
+From: Yokotoku <Yokotoku@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 09:36:18 +0900
+Subject: [PATCH] x1q: dts: CVP node for the out-of-tree x1q-cvp (c43)
+
+---
+ .../boot/dts/qcom/sm8250-samsung-x1q.dts      | 28 +++++++++++++++++++
+ 1 file changed, 28 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts b/arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts
+index 1f4c76f37..54ef3ac45 100644
+--- a/arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts
+@@ -588,3 +588,31 @@ npu: npu@9900000 {
+ 		status = "okay";
+ 	};
+ };
++
++/*
++ * c43 (Claude, 2026-12-05): CVP / EVA (out-of-tree module x1q-cvp, blacklisted at boot). From Samsung's
++ * kona-cvp.dtsi: registers 0xab00000, IRQ 234, MVS1C/MVS1 GDSCs, GCC_VIDEO_AXI1 + VIDEO_CC_MVS1C clocks, the HLOS
++ * context bank (SID 0x2120). The MVS1 core branch has no mainline clock (the driver toggles its CBCR in VIDEO_CC,
++ * hence the "videocc" register entry; MVS1_CLK_SRC sets the rate). Firmware cvpss (PAS 26) in mainline's cvp_mem.
++ */
++&soc {
++	cvp: cvp@ab00000 {
++		compatible = "x1q,sm8250-cvp";
++		reg = <0x0 0x0ab00000 0x0 0x100000>, <0x0 0x0abf0000 0x0 0x10000>;
++		reg-names = "cvp", "videocc";
++		interrupts = <GIC_SPI 234 IRQ_TYPE_LEVEL_HIGH>;
++		clocks = <&gcc GCC_VIDEO_AXI1_CLK>, <&videocc VIDEO_CC_MVS1C_CLK>, <&videocc VIDEO_CC_MVS1_CLK_SRC>;
++		clock-names = "gcc_video_axi1", "cvp_clk", "core_src";
++		resets = <&gcc GCC_VIDEO_AXI1_CLK_ARES>, <&videocc VIDEO_CC_MVS1C_CLK_ARES>;
++		reset-names = "cvp_axi_reset", "cvp_core_reset";
++		power-domains = <&videocc MVS1C_GDSC>, <&videocc MVS1_GDSC>, <&rpmhpd SM8250_MMCX>;
++		power-domain-names = "cvp", "core", "mmcx";
++		interconnects = <&gem_noc MASTER_AMPSS_M0 0 &config_noc SLAVE_VENUS_CFG 0>,
++				<&mmss_noc MASTER_VIDEO_PROC 0 &mc_virt SLAVE_EBI_CH0 0>;
++		interconnect-names = "cpu-cfg", "video-mem";
++		iommus = <&apps_smmu 0x2120 0x400>;
++		memory-region = <&cvp_mem>;
++		firmware-name = "qcom/sm8250/Samsung/x1q/cvpss.mbn";
++		status = "okay";
++	};
++};
+-- 
+2.53.0
+

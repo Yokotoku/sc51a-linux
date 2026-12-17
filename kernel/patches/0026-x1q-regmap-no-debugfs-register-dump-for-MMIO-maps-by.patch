@@ -1,0 +1,50 @@
+From dc96788767e5b6a13652947c78078530181b98bd Mon Sep 17 00:00:00 2001
+From: Yokotoku <Yokotoku@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 14:23:24 +0900
+Subject: [PATCH 26/27] x1q: regmap: no debugfs register dump for MMIO maps by
+ default (an unpowered block stalls the CPU) (c47)
+
+---
+ drivers/base/regmap/regmap-debugfs.c | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/base/regmap/regmap-debugfs.c b/drivers/base/regmap/regmap-debugfs.c
+index 18f1c6074..c5a54c7dd 100644
+--- a/drivers/base/regmap/regmap-debugfs.c
++++ b/drivers/base/regmap/regmap-debugfs.c
+@@ -9,6 +9,7 @@
+ #include <linux/slab.h>
+ #include <linux/mutex.h>
+ #include <linux/debugfs.h>
++#include <linux/moduleparam.h>
+ #include <linux/uaccess.h>
+ #include <linux/device.h>
+ #include <linux/list.h>
+@@ -22,6 +23,14 @@ struct regmap_debugfs_node {
+ };
+ 
+ static DEFINE_IDA(dummy_ida);
++/*
++ * x1q: reading the registers of an MMIO block whose power domain or clock is off stalls the CPU on the bus for
++ * good on SM8250 (seen with npu_cc, 2026-12-11). Do not offer the "registers" dump for MMIO maps unless
++ * regmap_mmio_dump=1 is given on the kernel command line.
++ */
++static bool regmap_mmio_dump;
++core_param(regmap_mmio_dump, regmap_mmio_dump, bool, 0400);
++
+ static struct dentry *regmap_debugfs_root;
+ static LIST_HEAD(regmap_debugfs_early_list);
+ static DEFINE_MUTEX(regmap_debugfs_early_lock);
+@@ -608,7 +617,8 @@ void regmap_debugfs_init(struct regmap *map)
+ 	debugfs_create_file("range", 0400, map->debugfs,
+ 			    map, &regmap_reg_ranges_fops);
+ 
+-	if (map->max_register || regmap_readable(map, 0)) {
++	if ((map->max_register || regmap_readable(map, 0)) &&
++	    (regmap_mmio_dump || !map->bus || !map->bus->fast_io)) {
+ 		umode_t registers_mode;
+ 
+ #if defined(REGMAP_ALLOW_WRITE_DEBUGFS)
+-- 
+2.53.0
+

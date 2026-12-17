@@ -1,0 +1,33 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# SC-51A: reset the MAX77705 USB-C block before udev loads the USB device drivers (Claude, 2026-12-13, journal #174/#175).
+# Why: after a power-on the block reads CC Control 1 = 0x97 and x1q-usbc-power resets it, which drops the hub's
+# USB 2 side for ~2 s. That hit the Wi-Fi dongle in the middle of its firmware start and wedged it (no network until
+# its power was removed). Here the same reset runs first; x1q-usbc-power then reads 0x1F and does nothing.
+# Never blocks the boot: every wait is bounded, always exit 0 (+ TimeoutStartSec in the unit). On any failure the
+# boot goes on and x1q-usbc-power does the reset as before. Disable: create /etc/x1q/usbc-early.disable.
+U=${X1Q_USBC_OP:-/usr/local/lib/x1q/usbc-op}; BUS=${X1Q_I2C:-/dev/i2c-0}
+USB=${X1Q_USB:-/sys/bus/usb/devices}; K=${X1Q_KMSG:-/dev/kmsg}; OFF=${X1Q_OFF:-/etc/x1q/usbc-early.disable}
+up() { cut -d' ' -f1 /proc/uptime; }
+say() { echo "x1q-usbc-early: $*" > "$K" 2>/dev/null; }
+devnum() { cat "$USB/1-1/devnum" 2>/dev/null; }
+[ -e "$OFF" ] && { say "disabled by file"; exit 0; }
+cc=$(timeout 3 "$U" "$BUS" ccctrl-read 1 2>&1)
+case $cc in
+*"0b 97"*) ;;
+*"0b "*) say "no reset needed ($(echo "$cc" | sed -n 's/.*reply 0x51: \(0b [0-9a-f]*\).*/\1/p'))"; exit 0 ;;
+*) say "CC Control 1 not readable, left to x1q-usbc-power"; exit 0 ;;
+esac
+old=$(devnum); t0=$(up)
+timeout 5 "$U" "$BUS" block-reset >/dev/null 2>&1; rc=$?
+t1=$(up)
+# wait for the hub to drop (max 1.5 s after the reset) and to come back (max 5 s)
+n=0; while [ $n -lt 15 ] && [ -n "$old" ] && [ "$(devnum)" = "$old" ]; do sleep 0.1; n=$((n + 1)); done
+m=0
+if [ "$(devnum)" = "$old" ]; then r="hub did not drop"
+else
+	while [ $m -lt 50 ] && [ -z "$(devnum)" ]; do sleep 0.1; m=$((m + 1)); done
+	new=$(devnum); r="hub ${old:-none} -> ${new:-not back}"
+fi
+say "block reset rc=$rc ($t0 -> $t1), $r, done at $(up)"
+exit 0

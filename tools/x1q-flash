@@ -1,0 +1,62 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# SC-51A: write a partition image from running Linux (Claude, 2026-11-23). Replaces carrying the
+# phone to the PC for Odin, for the partitions below only. Same result as Odin for a raw image:
+# Download mode also writes the raw bytes of recovery.img / boot.img into the partition.
+#
+# Policy (CLAUDE.md): run only after the user approved THIS write in the conversation.
+# Allowed partitions: recovery (Linux ESP), boot (UEFI). Never vbmeta / dtbo / BL / super / userdata.
+#
+# usage: x1q-flash [--dry-run] <recovery|boot> <image> <expected-sha256>
+# Steps (each must pass, otherwise nothing is written):
+#   1. partition by GPT label (/dev/disk/by-partlabel), PARTNAME check, not mounted
+#   2. image size <= partition size; image SHA256 == expected (from the build's SHA256SUMS)
+#   3. back up the current partition to /srv/backup/partitions/ (skipped if that exact content is kept)
+#   4. dd oflag=direct conv=fsync; sync; drop caches
+#   5. read back (iflag=direct) the image length and compare SHA256 -> on mismatch, write the backup back
+# Log: /srv/claude/flash.log
+set -eu
+DRY=0; [ "${1:-}" = "--dry-run" ] && { DRY=1; shift; }
+LABEL=${1:?partition label}; IMG=${2:?image}; WANT=${3:?expected sha256}
+LOG=/srv/claude/flash.log; BK=/srv/backup/partitions
+log() { echo "$(date -u +%FT%TZ) $LABEL $*" | tee -a "$LOG"; }
+die() { log "ABORT: $*"; exit 1; }
+[ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 2; }
+mkdir -p "${LOG%/*}" "$BK"
+
+case "$LABEL" in recovery|boot) ;; *) die "partition '$LABEL' is not allowed" ;; esac
+DEV=$(readlink -f "/dev/disk/by-partlabel/$LABEL") || die "no partlabel $LABEL"
+N=${DEV##*/}
+grep -qx "PARTNAME=$LABEL" "/sys/class/block/$N/uevent" || die "$DEV is not PARTNAME=$LABEL"
+findmnt -rn -S "$DEV" >/dev/null 2>&1 && die "$DEV is mounted"
+PSZ=$(blockdev --getsize64 "$DEV")
+[ -f "$IMG" ] || die "no image $IMG"
+ISZ=$(stat -c %s "$IMG")
+[ "$ISZ" -gt 0 ] && [ "$ISZ" -le "$PSZ" ] || die "image size $ISZ vs partition $PSZ"
+[ $((ISZ % 4096)) -eq 0 ] || die "image size $ISZ is not a multiple of 4096"
+HAVE=$(sha256sum "$IMG" | cut -d' ' -f1)
+[ "$HAVE" = "$WANT" ] || die "image sha256 $HAVE != expected $WANT"
+CUR=$(head -c "$ISZ" "$DEV" | sha256sum | cut -d' ' -f1)
+log "dev=$DEV part=$PSZ image=$ISZ sha=$WANT current=$CUR dry=$DRY"
+[ "$CUR" = "$WANT" ] && log "NOTE: partition already holds this image"
+
+B="$BK/$LABEL-$(date -u +%Y%m%dT%H%M%SZ)-${CUR%"${CUR#????????????????}"}.img"
+EXIST=$(ls "$BK/$LABEL-"*"-${CUR%"${CUR#????????????????}"}.img" 2>/dev/null | head -1 || true)
+if [ -n "$EXIST" ]; then log "backup of current content exists: $EXIST"; B=$EXIST
+elif [ $DRY -eq 0 ]; then
+  dd if="$DEV" of="$B" bs=4M iflag=direct status=none; sync
+  [ "$(head -c "$ISZ" "$B" | sha256sum | cut -d' ' -f1)" = "$CUR" ] || die "backup verify failed"
+  log "backup $B"
+else log "dry-run: would back up to $B"; fi
+
+[ $DRY -eq 1 ] && { log "dry-run OK (nothing written)"; exit 0; }
+
+log "WRITE start"
+dd if="$IMG" of="$DEV" bs=4M oflag=direct conv=fsync status=none
+sync; blockdev --flushbufs "$DEV"; echo 3 > /proc/sys/vm/drop_caches
+GOT=$(dd if="$DEV" bs=4096 count=$((ISZ / 4096)) iflag=direct status=none | sha256sum | cut -d' ' -f1)
+if [ "$GOT" = "$WANT" ]; then log "WRITE OK verified $GOT"; exit 0; fi
+log "VERIFY FAILED got=$GOT; restoring backup $B"
+dd if="$B" of="$DEV" bs=4M oflag=direct conv=fsync status=none; sync; echo 3 > /proc/sys/vm/drop_caches
+R=$(dd if="$DEV" bs=4096 count=$((ISZ / 4096)) iflag=direct status=none | sha256sum | cut -d' ' -f1)
+log "restore readback=$R (expected $CUR)"; exit 1

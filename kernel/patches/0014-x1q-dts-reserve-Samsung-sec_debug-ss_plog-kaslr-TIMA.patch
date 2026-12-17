@@ -1,0 +1,57 @@
+From 9a09526847b7b3b107f399e61e0dfd76b1cec1aa Mon Sep 17 00:00:00 2001
+From: Yokotoku <Yokotoku@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 12:42:48 +0900
+Subject: [PATCH] x1q: dts: reserve Samsung sec_debug, ss_plog, kaslr, TIMA and
+ RKP regions (no-map) (c34)
+
+---
+ .../boot/dts/qcom/sm8250-samsung-x1q.dts      | 33 +++++++++++++++++++
+ 1 file changed, 33 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts b/arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts
+index f03a8d226..b57abe5ef 100644
+--- a/arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts
+@@ -8,6 +8,39 @@ / {
+ 	model = "Samsung Galaxy S20";
+ 	compatible = "samsung,x1q", "qcom,sm8250";
+ 	chassis-type = "handset";
++
++	/*
++	 * c34 (journal #73): Samsung regions from the stock dtbo (board-id 14, PVR Rev05) that the
++	 * UEFI memory map hands to Linux as RAM. Touching them stops the CPU without any error
++	 * (NMI does not answer, the hardware watchdog resets the phone): seen when page cache or a
++	 * test filled the memory below 4 GB. TIMA/RKP are protected by the Samsung hypervisor.
++	 */
++	reserved-memory {
++		samsung_sec_debug_mem: sec-debug@9f000000 {
++			reg = <0x0 0x9f000000 0x0 0x800000>;
++			no-map;
++		};
++
++		samsung_ss_plog_mem: ss-plog@9f800000 {
++			reg = <0x0 0x9f800000 0x0 0x200000>;
++			no-map;
++		};
++
++		samsung_kaslr_mem: kaslr@a0001000 {
++			reg = <0x0 0xa0001000 0x0 0x1000>;
++			no-map;
++		};
++
++		samsung_tima_mem: tima@b0100000 {
++			reg = <0x0 0xb0100000 0x0 0x100000>;
++			no-map;
++		};
++
++		samsung_rkp_mem: rkp@b0200000 {
++			reg = <0x0 0xb0200000 0x0 0x200000>;
++			no-map;
++		};
++	};
+ };
+ 
+ &adsp {
+-- 
+2.53.0
+

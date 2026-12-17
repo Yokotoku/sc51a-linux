@@ -1,0 +1,15 @@
+/work/
+/out/
+/builds/
+/artifacts/
+/stock/
+/toolchain/
+/uefi/resources/x1q-stock-fdt0.dtb
+*.o
+*.ko
+*.mod
+*.mod.c
+.*.cmd
+Module.symvers
+modules.order
+__pycache__/

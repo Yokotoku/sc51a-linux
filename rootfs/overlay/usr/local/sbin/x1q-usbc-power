@@ -1,0 +1,303 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: MIT
+# SC-51A USB-C power-role keeper (Claude, 2026-11-26, user request: "prefer external power, whatever the plug order").
+# Problem: if the hub is attached while its PD input is unplugged, the MAX77705 firmware makes the phone the
+# SOURCE (it powers the hub from the battery). Plugging PD into the hub later does not switch it back, so the
+# phone discharges until it dies (also after a power outage).
+# Fix: when the phone has been SOURCE for SOURCE_WAIT s, ask the partner for a USB-PD PR_SWAP
+# (usbc-op pr-swap: mailbox opcode 0x37, data 0x02). A hub with PD power accepts and becomes the source;
+# a hub without power rejects and nothing changes. Retries back off (BACKOFF) while the phone stays SOURCE;
+# any status change while SOURCE (e.g. PD plugged into the hub) triggers a retry after CHANGE_WAIT s.
+# Second case (seen 2026-11-26, journal #56): after the hub loses PD the phone shows NO connection and
+# VBUS 0, and stays so after PD comes back, until the cable is re-plugged. When that lasts NONE_WAIT s,
+# run usbc-op cc-redetect (CC detection off 1 s, then on = a software re-plug; it does not drop an
+# existing attach). Retries NONE_BACKOFF. At start, usbc-op cc-restore turns detection back on if an
+# earlier run was interrupted (the firmware keeps CC control across reboots).
+# cc-redetect did NOT recover it (journal #56). Now (NONE_ACTION, journal #57): usbc-op manual-swap
+# (Type-C manual role swap, transient). Idea: the phone briefly becomes SOURCE and wakes the hub; the
+# SOURCE rule above then asks for PR_SWAP so the hub (with PD) powers the phone again.
+# Logs: /srv/claude/usbc/usbc-<boot>.log (state changes, attempts). State for the status page: /run/x1q-usbc.state
+# Plug orientation (c31+, journal #59): the QMP PHY's x1q_orientation (kernel patch 0012) is set from the CC pin
+# (CCPinStat 1 -> normal, 2 -> reverse; ORIENT_MAP) while attached, after the pin reads the same twice.
+# Devices detected before the switch stay on USB 2, so afterwards the USB 2 root port is disabled for 2 s
+# (REENUM): everything re-attaches and USB 3 devices come back on the SuperSpeed bus (verified 2026-11-26).
+# USB recovery (journal #60): after re-plugging the phone-side cable, VBUS and the CC pin are fine and the
+# USB 2 switch is closed (CTRL1 0x09), but the USB host never sees an attach. When VBUS is present and
+# no USB device exists for USB_WAIT s, try in order (logged, so we learn which one works):
+#   1 root ports off/on   2 PHY re-init (orientation toggled and set back)   3 dwc3 unbind/bind
+# then wait USB_LADDER_PAUSE s and start over. Only Linux-side actions: nothing is written to the MAX77705.
+# Cause found (journal #60): after a re-plug the MAX77705 leaves the USB 2 switch OPEN (CTRL1 0x3F).
+# First, after USB2_WAIT s: usbc-op usb2-connect (writes 0x09 only if it reads 0x3F; user approval
+# 2026-11-27); if USB then appears on USB 2 only, re-enumerate once so the hub's USB 3 side comes up.
+# Last resort (journal #61/#62, user approval 2026-11-27): no ladder step brings USB back after a re-plug,
+# and a plain reboot does not either (#62); only a FULL power-off resets the MAX77705 state. So when VBUS is
+# present and no USB device exists for AUTO_REBOOT_S s: set the PMIC RTC alarm (+RTC_WAKE_S) and power off;
+# the alarm powers the phone on again (PON reason RTC, verified 2026-11-27). At most once per AUTO_REBOOT_MIN_GAP s (wall clock,
+# file AUTO_REBOOT_STAMP). Uses `systemctl reboot --check-inhibitors=yes`: software that must not be
+# interrupted can hold `systemd-inhibit --what=shutdown` and the reboot waits (retried later).
+# /srv/claude/usbc-autoreboot.disable: log only.
+# Limit (changed 2026-11-27, #63): the stamp is removed once USB has worked for USB_OK_S s after a boot,
+# so every new event (outage, re-plug) gets its power cycle; only a cycle that did NOT bring USB back
+# makes the next one wait AUTO_REBOOT_MIN_GAP s (no endless loop).
+# AUTO_REBOOT_S 180 -> 90 (2026-11-29): the ladder (steps 1-3) never brought USB back in 35 tries (journal #67).
+# USB 2 only (added 2026-11-28, journal #67/#68): after a warm reboot the hub often comes up on USB 2 only
+# (no device on bus 2); PHY re-init and dwc3 rebind do not help, a full power cycle does. When VBUS is present
+# and USB devices exist but none on bus 2 for USB2ONLY_S s: the same power cycle (same limits and stamp).
+# The stamp is now removed only after SuperSpeed (bus 2) has worked for USB_OK_S s.
+# USB Type-C block reset (added 2026-11-29, docs/usbc-pd.md, journal #81, user approval for E1-E3):
+# `usbc-op block-reset` (reg 0x80 = 0x0F, what Android does at every shutdown) brings the block from its
+# power-on state (CC Control 1 0x97, no PD, re-plug never recovers) to the normal state (0x1F, PD SINK,
+# PSRDY) without dropping USB (E1). Done once at start when CC Control 1 reads 0x97, and as the first
+# action when VBUS is present but no USB device exists (before the ladder and the power cycle).
+import glob, os, re, subprocess, time
+
+U = "/usr/local/lib/x1q/usbc-op"; BUS = "/dev/i2c-0"
+IV = 5; SOURCE_WAIT = 20; BACKOFF = [60, 300, 900]; CHANGE_WAIT = 5
+# Verified 2026-11-26 (journal #58): with the hub's PD absent the swap replies 0xE0 and nothing changes
+# (the phone does not power the hub, no extra drain), so a fixed 60 s retry is harmless; with PD back it
+# replies 0x01 and the phone is SINK and charging 3 s later.
+# 60/60 -> 10/10 (2026-12-13, journal #168/#169): the swap is what brings the link back after an outage, so every cut,
+# even of 10 s, cost ~65 s. Without hub power the swap replies 0xE0 and the phone stays "none": no SOURCE, no extra drain.
+NONE_WAIT = 10; NONE_BACKOFF = [10]; NONE_ACTION = "manual-swap"
+ORIENT_MAP = {"1": "normal", "2": "reverse"}
+USB_WAIT = 15; USB_STEP_WAIT = 15; USB_LADDER_PAUSE = 300; USB2_WAIT = 3
+AUTO_REBOOT_S = 90;  AUTO_REBOOT_MIN_GAP = 3600; RTC_WAKE_S = 90; USB_OK_S = 300; USB2ONLY_S = 600
+WAKEALARM = "/sys/class/rtc/rtc0/wakealarm"
+AUTO_REBOOT_STAMP = "/srv/claude/usbc/last-auto-reboot"; AUTO_REBOOT_DISABLE = "/srv/claude/usbc-autoreboot.disable"
+DWC3 = "a600000.usb"; DWC3_DRV = "/sys/bus/platform/drivers/dwc3"
+REENUM = "/sys/bus/usb/devices/1-0:1.0/usb1-port1/disable"
+
+def usb_devices():
+    return [d for d in os.listdir("/sys/bus/usb/devices") if re.match(r"^\d+-[\d.]+$", d)]
+
+def wr(path, val):
+    with open(path, "w") as f: f.write(val)
+
+def usb_step(n, orient_file):
+    if n == 1:
+        ports = glob.glob("/sys/bus/usb/devices/*-0:1.0/usb*-port*/disable")
+        try:
+            for p in ports: wr(p, "1")
+            time.sleep(2)
+        finally:
+            for p in ports:
+                try: wr(p, "0")
+                except OSError: pass
+        return f"root ports off/on {len(ports)}"
+    if n == 2:
+        if not orient_file: return "no orientation control"
+        cur = open(orient_file).read().strip()
+        wr(orient_file, "normal" if cur == "reverse" else "reverse"); time.sleep(1); wr(orient_file, cur)
+        return f"PHY re-init (back to {cur})"
+    if n == 3:
+        wr(f"{DWC3_DRV}/unbind", DWC3); time.sleep(2); wr(f"{DWC3_DRV}/bind", DWC3)
+        return "dwc3 unbind/bind"
+
+def reenumerate():
+    try:
+        with open(REENUM, "w") as f: f.write("1")
+        time.sleep(2)
+    finally:
+        with open(REENUM, "w") as f: f.write("0")
+boot = open("/proc/sys/kernel/random/boot_id").read()[:8]
+d = "/srv/claude/usbc" if os.path.ismount("/srv") else "/run/x1q"
+os.makedirs(d, exist_ok=True)
+LOG = open(f"{d}/usbc-{boot}.log", "a", buffering=1)
+
+def up(): return float(open("/proc/uptime").read().split()[0])
+def log(msg): LOG.write(f"{up():.0f} {msg}\n")
+
+def status():
+    r = subprocess.run([U, BUS, "status"], capture_output=True, text=True, timeout=10)
+    if r.returncode != 0: return None
+    kv = {}
+    for tok in r.stdout.split():
+        if "=" in tok:
+            k, v = tok.split("=", 1); kv[k] = v
+    return kv
+
+def bat_ma():
+    try:
+        r = subprocess.run(["/usr/local/lib/x1q/i2c-read-words", BUS, "0x36", "0x0A"], capture_output=True, text=True, timeout=5)
+        v = int(r.stdout.split("dec=")[1].split()[0]); v = v - 65536 if v >= 32768 else v
+        return v * 5 // 16
+    except Exception: return None
+
+def write_state(s, kv, ma):
+    txt = s
+    if kv: txt += f" cc{kv.get('ccpin')} vbus={kv.get('vbusdet')} pd=0x{kv.get('pdmsg','??')[-2:]}"
+    if ma is not None: txt += f" bat={ma:+d}mA"
+    try:
+        with open("/run/x1q-usbc.state.tmp", "w") as f: f.write(txt + "\n")
+        os.replace("/run/x1q-usbc.state.tmp", "/run/x1q-usbc.state")
+    except OSError: pass
+
+log(f"# start iv={IV} source_wait={SOURCE_WAIT} backoff={BACKOFF} none_wait={NONE_WAIT} none_backoff={NONE_BACKOFF}")
+r = subprocess.run([U, BUS, "cc-restore"], capture_output=True, text=True, timeout=15)
+log(f"cc-restore rc={r.returncode} {r.stdout.strip().splitlines()[-1] if r.stdout.strip() else r.stderr.strip()}")
+BLOCK_RESET_WAIT = 10; blockreset_done = False
+def block_reset(why):
+    r = subprocess.run([U, BUS, "block-reset"], capture_output=True, text=True, timeout=20)
+    st = [l for l in r.stdout.splitlines() if l.startswith("ccstat")]
+    log(f"BLOCK_RESET ({why}) rc={r.returncode} {st[0] if st else r.stderr.strip()[:120]}")
+    r2 = subprocess.run([U, BUS, "ccctrl-read", "1"], capture_output=True, text=True, timeout=10)
+    log(f"  cc control 1 after: {r2.stdout.strip().splitlines()[-1] if r2.stdout.strip() else r2.stderr.strip()}")
+r1 = subprocess.run([U, BUS, "ccctrl-read", "1"], capture_output=True, text=True, timeout=10)
+if "0b 97" in r1.stdout:
+    block_reset("CC Control 1 is 0x97 (power-on state)")
+last = None; src_since = None; next_try = 0.0; tries = 0
+# a power cycle may end by cable power (PON CBL) before the RTC alarm: clear a leftover alarm, or a later
+# manual power-off could be followed by an unexpected power-on (#63)
+try:
+    if open(WAKEALARM).read().strip():
+        with open(WAKEALARM, "w") as f: f.write("0")
+        log("cleared a leftover RTC wake alarm")
+except OSError: pass
+orient_files = glob.glob("/sys/bus/platform/devices/*/x1q_orientation")
+ORIENT = orient_files[0] if orient_files else None
+log(f"orientation control: {ORIENT or 'not available (kernel without patch 0012)'}")
+pin_prev = None
+nodev_since = None; usb_next = 0.0; usb_n = 0; sw_done = False; reboot_logged = 0.0; usb2only_since = None
+
+def try_auto_reboot(nodev_s, why_short="no USB device"):
+    global reboot_logged
+    t = time.time()
+    try: last = float(open(AUTO_REBOOT_STAMP).read().strip())
+    except (OSError, ValueError): last = 0.0
+    if os.path.exists(AUTO_REBOOT_DISABLE) or t - last < AUTO_REBOOT_MIN_GAP:
+        if t - reboot_logged > 600:
+            why = "disabled by file" if os.path.exists(AUTO_REBOOT_DISABLE) else f"last auto reboot {t - last:.0f}s ago"
+            log(f"AUTO_REBOOT skipped ({why}); {why_short} for {nodev_s:.0f}s"); reboot_logged = t
+        return
+    r = subprocess.run(["systemctl", "poweroff", "--check-inhibitors=yes", "--dry-run"], capture_output=True, text=True)
+    if r.returncode != 0:
+        if t - reboot_logged > 600:
+            log(f"AUTO_REBOOT blocked by an inhibitor: {r.stderr.strip()[:200]}"); reboot_logged = t
+        return
+    with open(AUTO_REBOOT_STAMP, "w") as f: f.write(f"{t:.0f}\n")
+    try:
+        with open(WAKEALARM, "w") as f: f.write("0")
+        with open(WAKEALARM, "w") as f: f.write(f"+{RTC_WAKE_S}")
+        alarm = open(WAKEALARM).read().strip()
+    except OSError as e:
+        log(f"AUTO_REBOOT: RTC alarm failed ({e}) -> plain reboot"); os.sync()
+        subprocess.run(["systemctl", "reboot", "--check-inhibitors=yes"]); time.sleep(60); return
+    log(f"AUTO_REBOOT: VBUS present, {why_short} for {nodev_s:.0f}s -> power off, RTC alarm +{RTC_WAKE_S}s ({alarm})")
+    subprocess.run(["logger", "-t", "x1q-usbc-power", f"auto power cycle (RTC wake): {why_short}"])
+    os.sync()
+    subprocess.run(["systemctl", "poweroff", "--check-inhibitors=yes"])
+    time.sleep(60)
+none_since = None; none_next = 0.0; none_tries = 0
+while True:
+    kv = status(); ma = bat_ma(); now = up()
+    if kv is None:
+        write_state("usbc-read-error", None, ma)
+        if last != "error": log("status read error"); last = "error"
+        time.sleep(IV); continue
+    cc = kv.get("ccstat"); key = f"{cc} pin={kv.get('ccpin')} vbus={kv.get('vbusdet')} pdmsg={kv.get('pdmsg')} role={kv.get('data_role')}"
+    if key != last:
+        raw = " ".join(f"{k}={kv.get(k)}" for k in ("usbc_status1", "sysmsg", "bc_status", "cc_status0", "cc_status1", "pd_status0", "pd_status1"))
+        r1 = subprocess.run([U, BUS, "ctrl1-read"], capture_output=True, text=True, timeout=10)
+        c1 = r1.stdout.split("reply 0x51:")[-1].split("(")[0].strip() if "reply 0x51:" in r1.stdout else f"rc={r1.returncode}"
+        log(f"STATE {key} bat_mA={ma} raw: {raw} ctrl1(usb2 switch)=[{c1}]")
+        if cc == "SOURCE" and src_since is not None: next_try = min(next_try, now + CHANGE_WAIT)
+        last = key
+    write_state(cc, kv, ma)
+    pin = kv.get("ccpin")
+    # after a cold start CCStat reads "none" while attached and powered (CC control 1 = 0x97): accept VBUS present
+    if ORIENT and (cc in ("SINK", "SOURCE") or kv.get("vbusdet") == "1") and pin in ORIENT_MAP and pin == pin_prev \
+            and not os.path.exists("/srv/claude/usbc-orient.disable"):     # manual tests
+        want = ORIENT_MAP[pin]
+        try:
+            cur = open(ORIENT).read().strip()
+            if cur != want:
+                with open(ORIENT, "w") as f: f.write(want)
+                log(f"ORIENTATION {cur} -> {want} (cc pin {pin})")
+                time.sleep(2)
+                try:
+                    reenumerate(); log("  USB 2 root port re-enumerated")
+                except OSError as e:
+                    log(f"  re-enumerate failed: {e}")
+        except OSError as e:
+            log(f"ORIENTATION write failed: {e}")
+    pin_prev = pin
+    devs = usb_devices()
+    ss = any(x.startswith("2-") for x in devs)
+    if ss and now > USB_OK_S and os.path.exists(AUTO_REBOOT_STAMP):
+        try:
+            os.remove(AUTO_REBOOT_STAMP); log(f"USB 3 has worked for {USB_OK_S}s after boot: power-cycle limit reset")
+        except OSError: pass
+    if kv.get("vbusdet") == "1" and devs and not ss:
+        if usb2only_since is None: usb2only_since = now; log(f"USB 2 only (no device on bus 2): {devs}")
+        if now - usb2only_since >= USB2ONLY_S:
+            try_auto_reboot(now - usb2only_since, "USB 2 only")
+    else:
+        if usb2only_since is not None: log(f"USB 2 only ended after {now - usb2only_since:.0f}s: devices={devs or 'none'}")
+        usb2only_since = None
+    if kv.get("vbusdet") == "1" and not devs:
+        if nodev_since is None: nodev_since = now; usb_next = now + USB_WAIT; usb_n = 0; sw_done = False; blockreset_done = False
+        if now - nodev_since >= AUTO_REBOOT_S:
+            try_auto_reboot(now - nodev_since)
+        if not sw_done and now >= nodev_since + USB2_WAIT:
+            sw_done = True
+            r = subprocess.run([U, BUS, "usb2-connect"], capture_output=True, text=True, timeout=15)
+            out = [l for l in r.stdout.splitlines() if l.startswith(("ctrl1", "already"))]
+            log(f"USB2_SWITCH rc={r.returncode} {' | '.join(out)} {r.stderr.strip()}")
+            if r.returncode == 0:
+                time.sleep(8)
+                d2 = usb_devices()
+                log(f"  after switch: usb devices = {d2 or 'none'}")
+                if d2 and not any(x.startswith('2-') for x in d2):
+                    try: reenumerate(); log("  USB 2 root port re-enumerated (for USB 3)")
+                    except OSError as e: log(f"  re-enumerate failed: {e}")
+                usb_next = up() + USB_WAIT
+            continue
+        if not blockreset_done and now >= nodev_since + USB2_WAIT + BLOCK_RESET_WAIT:
+            blockreset_done = True
+            block_reset("VBUS present, no USB device")
+            time.sleep(BLOCK_RESET_WAIT)
+            log(f"  after block reset: usb devices = {usb_devices() or 'none'}")
+            usb_next = up() + USB_WAIT
+            continue
+        if now >= usb_next:
+            usb_n = usb_n % 3 + 1
+            try: what = usb_step(usb_n, ORIENT)
+            except OSError as e: what = f"step {usb_n} failed: {e}"
+            log(f"USB_RECOVERY step {usb_n}: {what}")
+            time.sleep(USB_STEP_WAIT)
+            log(f"  after step {usb_n}: usb devices = {usb_devices() or 'none'}")
+            usb_next = up() + (USB_LADDER_PAUSE if usb_n == 3 else 0)
+            continue
+    else:
+        if nodev_since is not None:
+            log(f"USB recovery ended after {now - nodev_since:.0f}s (last step {usb_n}): devices={devs or 'none'} vbus={kv.get('vbusdet')}")
+        nodev_since = None
+    if cc == "SOURCE":
+        if src_since is None: src_since = now; next_try = now + SOURCE_WAIT; tries = 0
+        if now >= next_try:
+            r = subprocess.run([U, BUS, "pr-swap"], capture_output=True, text=True, timeout=15)
+            log(f"PR_SWAP try={tries + 1} rc={r.returncode} {' | '.join(r.stdout.split(chr(10))[-2:-1])}")
+            for wait in (3, 10):
+                time.sleep(wait if wait == 3 else 7)
+                k2 = status() or {}
+                log(f"  +{wait}s ccstat={k2.get('ccstat')} pdmsg={k2.get('pdmsg')} vbus={k2.get('vbusdet')} bat_mA={bat_ma()}")
+            next_try = up() + BACKOFF[min(tries, len(BACKOFF) - 1)]; tries += 1
+    else:
+        if src_since is not None: log(f"left SOURCE after {now - src_since:.0f}s ({tries} PR_SWAP tries)")
+        src_since = None
+    if cc == "none" and kv.get("vbusdet") == "0":
+        if none_since is None: none_since = now; none_next = now + NONE_WAIT; none_tries = 0
+        if now >= none_next:
+            r = subprocess.run([U, BUS, NONE_ACTION], capture_output=True, text=True, timeout=20)
+            out = [l for l in r.stdout.splitlines() if l.startswith(("cc_control1", "restore", "detection", "reply"))]
+            log(f"NONE_ACTION {NONE_ACTION} try={none_tries + 1} rc={r.returncode} {' | '.join(out)} {r.stderr.strip()}")
+            for wait in (3, 10):
+                time.sleep(3 if wait == 3 else 7)
+                k2 = status() or {}
+                log(f"  +{wait}s ccstat={k2.get('ccstat')} pin={k2.get('ccpin')} vbus={k2.get('vbusdet')} pdmsg={k2.get('pdmsg')} cc1=0x{k2.get('cc_status1','??')[-2:]} bat_mA={bat_ma()}")
+            none_next = up() + NONE_BACKOFF[min(none_tries, len(NONE_BACKOFF) - 1)]; none_tries += 1
+            continue                      # re-read the state at once (status page must not show a stale state)
+    else:
+        if none_since is not None: log(f"left no-connection after {now - none_since:.0f}s ({none_tries} {NONE_ACTION} tries)")
+        none_since = None
+    time.sleep(IV)

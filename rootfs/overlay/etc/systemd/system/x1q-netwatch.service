@@ -1,0 +1,11 @@
+[Unit]
+Description=SC-51A: network watchdog (LAN via the USB adapter, Tailscale): reconfigure, re-attach, power cycle
+After=local-fs.target srv.mount network.target
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/sbin/x1q-netwatch
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

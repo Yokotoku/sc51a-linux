@@ -1,0 +1,12 @@
+[Unit]
+Description=SC-51A: keep the phone a USB-C power SINK when the hub has PD power (PR_SWAP when it is SOURCE)
+# srv.mount: /srv is nofail, so local-fs.target does not wait for it (logs went to /run, 2026-11-26)
+After=local-fs.target srv.mount
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/sbin/x1q-usbc-power
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

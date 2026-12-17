@@ -1,0 +1,9 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# SC-51A: start the battery-temperature CPU guard (/usr/local/lib/x1q/thermal-guard.sh,
+# claude/tools/thermal-guard.sh) with a per-boot log. Unlike the charger, the guard must run
+# even if /srv is missing, so the log falls back to /run.
+B=$(cut -c1-8 /proc/sys/kernel/random/boot_id)
+if mountpoint -q /srv; then L=/srv/claude/thermal; else L=/run/x1q; fi
+mkdir -p "$L"
+exec /bin/sh /usr/local/lib/x1q/thermal-guard.sh "$L/guard-$B.log" 10 60

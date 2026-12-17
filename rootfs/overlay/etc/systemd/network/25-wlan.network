@@ -1,0 +1,22 @@
+# SC-51A work-bench Wi-Fi (Claude, 2026-11-30; docs/wifi.md). wpa_supplicant@wlan0 associates
+# (started by udev, etc/udev/rules.d/90-x1q-wlan.rules; networks in
+# /etc/wpa_supplicant/wpa_supplicant-wlan0.conf, added with x1q-wifi-add). DHCP like the wired LAN,
+# but its routes have a higher metric so the wired LAN wins when both are up. No IPv6 on the LAN.
+[Match]
+Name=wlan0
+
+[Network]
+DHCP=ipv4
+LinkLocalAddressing=no
+IPv6AcceptRA=no
+
+[DHCPv4]
+ClientIdentifier=mac
+UseDNS=yes
+SendHostname=yes
+Hostname=sc51a-wlan
+RouteMetric=2048
+
+[Link]
+# Not needed for "network online" (the wired LAN is the main link; the adapter is often absent).
+RequiredForOnline=no

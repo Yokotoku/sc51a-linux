@@ -1,0 +1,25 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# SC-51A screen control (Claude). OLED burn-in protection for server use.
+# off:    detach fbcon from the framebuffer and fill it with black (OLED pixels off).
+# status: show fbcon binding and the first framebuffer bytes.
+# on:     not possible at runtime with simplefb (re-binding fbcon does not redraw); reboot instead.
+set -eu
+VT=/sys/class/vtconsole/vtcon1/bind
+case "${1:-status}" in
+  off)
+    [ -e "$VT" ] && echo 0 > "$VT"
+    # 1440x3200 x 4 bytes, stride 5760
+    dd if=/dev/zero of=/dev/fb0 bs=5760 count=3200 status=none
+    logger -t x1q-screen "screen off (fbcon unbound, fb cleared)"
+    ;;
+  status)
+    echo "fbcon_bind=$(cat "$VT" 2>/dev/null || echo NA)"
+    printf 'fb_first_bytes='; dd if=/dev/fb0 bs=16 count=1 status=none | od -An -tx1 | tr -s ' '
+    ;;
+  on)
+    echo "screen on requires a reboot (simplefb cannot be re-enabled at runtime)" >&2
+    exit 1
+    ;;
+  *) echo "usage: $0 {off|status|on}" >&2; exit 2 ;;
+esac

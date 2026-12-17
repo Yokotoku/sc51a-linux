@@ -1,0 +1,39 @@
+From ede91d652221fd389883718ecc574c12ab06bd47 Mon Sep 17 00:00:00 2001
+From: Yokotoku <Yokotoku@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 00:37:38 +0900
+Subject: [PATCH] x1q: dts: NPU iommus for /dev/msm_npu buffers (c42)
+
+---
+ arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts b/arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts
+index 6f93570bb..1f4c76f37 100644
+--- a/arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts
+@@ -507,8 +507,10 @@ &cdsp_secure_heap {
+  * NPU (out-of-tree modules x1q-npucc and x1q-npu, kernel/x1q-modules/; blacklisted at boot, loaded by x1q-accel).
+  * Register blocks, interrupts, clocks and power levels from Samsung's SM8250 kernel (kona-npu.dtsi, kona.dtsi,
+  * kona-v2.dtsi: npucc-kona-v2, msm_npu, pil npu PAS id 23). The firmware region is mainline's npu_mem (5 MB at
+- * 0x86900000; Samsung's dtbo puts it at 0x8d400000, the npu firmware is relocatable). No iommus yet: stage 1 only
+- * boots the firmware and runs an IPC loopback, it maps no buffers.
++ * 0x86900000; Samsung's dtbo puts it at 0x8d400000, the npu firmware is relocatable).
++ * c42: iommus (stream IDs as in Samsung's kona-npu.dtsi) for /dev/msm_npu (stage 2): buffers are mapped through the
++ * SMMU to 32-bit addresses for the firmware. The SMMU attaches the device at boot (stream mapping only; the NPU
++ * stays powered off until x1q-npu powers it).
+  */
+ &soc {
+ 	npucc: clock-controller@9980000 {
+@@ -577,6 +579,9 @@ npu: npu@9900000 {
+ 		interconnects = <&compute_noc MASTER_NPU 0 &mc_virt SLAVE_EBI_CH0 0>,
+ 				<&gem_noc MASTER_AMPSS_M0 0 &config_noc SLAVE_NPU_CFG 0>;
+ 		interconnect-names = "npu-ddr", "cpu-cfg";
++		iommus = <&apps_smmu 0x1081 0x400>, <&apps_smmu 0x1082 0x400>,
++			 <&apps_smmu 0x10a1 0x400>, <&apps_smmu 0x10a2 0x400>,
++			 <&apps_smmu 0x10c1 0x400>, <&apps_smmu 0x10c2 0x400>;
+ 		memory-region = <&npu_mem>;
+ 		qcom,qmp = <&aoss_qmp>;
+ 		firmware-name = "qcom/sm8250/Samsung/x1q/npu.mbn";
+-- 
+2.53.0
+

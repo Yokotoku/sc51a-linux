@@ -1,0 +1,60 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# SC-51A: one-shot health check (Claude, 2026-12-03). READ-ONLY. Run as root:
+#   sudo x1q-modcheck          (about 15 s; installed as /usr/local/sbin/x1q-modcheck)
+# Prints OK / NG / INFO lines: USB 3 (hub at 5000M), network (LAN/Wi-Fi/Tailscale), every thermistor (range, moving,
+# far from the others), battery (fuel gauge + batt_wpc_therm), USB-C power state, services, kernel errors since boot.
+. /usr/local/lib/x1q/therm-lib.sh
+R=/usr/local/lib/x1q/i2c-read-words
+rw() { "$R" /dev/i2c-0 "$1" "$2" 2>/dev/null | sed -n 's/.*dec=//p'; }
+p() { printf '%-4s %s\n' "$1" "$2"; }
+NG=0; ng() { p NG "$1"; NG=$((NG + 1)); }
+
+echo "== x1q-modcheck $(date '+%F %T') up $(cut -d' ' -f1 /proc/uptime | cut -d. -f1)s recovery-kernel $(uname -r)"
+# USB
+hub3=$(for d in /sys/bus/usb/devices/*-*; do [ -f $d/speed ] && [ "$(cat $d/speed)" = 5000 ] && echo $(basename $d); done | head -1)
+[ -n "$hub3" ] && p OK "USB 3: $hub3 at 5000M" || ng "USB 3: no device at 5000M (hub on USB 2 only, or not connected)"
+for d in /sys/bus/usb/devices/*-*; do [ -f $d/idVendor ] && p INFO "usb $(basename $d) $(cat $d/speed)M $(cat $d/idVendor):$(cat $d/idProduct) $(cat $d/product 2>/dev/null)"; done
+# network
+enx=$(ls /sys/class/net | grep '^enx' | head -1)
+[ -n "$enx" ] && { ip -4 -br addr show "$enx" | grep -q '[0-9]\.' && p OK "LAN $enx $(ip -4 -br addr show $enx | awk '{print $3}')" || ng "LAN $enx has no IPv4"; } || p INFO "LAN: no enx interface"
+if [ -e /sys/class/net/wlan0 ]; then
+  a=$(ip -4 -br addr show wlan0 | awk '{print $3}'); [ -n "$a" ] && p OK "Wi-Fi wlan0 $a" || ng "Wi-Fi wlan0 has no IPv4"
+else p INFO "Wi-Fi: no wlan0"; fi
+gw=$(ip route show default | awk '{print $3; exit}')
+# the firewall lets only DNS to the router out (ping is dropped), so ask the router's DNS like x1q-netwatch does
+[ -n "$gw" ] && getent ahostsv4 debian.org >/dev/null 2>&1 && p OK "gateway $gw, DNS answers" || ng "gateway ${gw:-none}: DNS does not answer"
+ts=$(tailscale status --json 2>/dev/null | sed -n 's/.*"BackendState": *"\([A-Za-z]*\)".*/\1/p' | head -1)
+[ "$ts" = Running ] && p OK "Tailscale Running" || ng "Tailscale ${ts:-unknown}"
+# thermistors: two reads 10 s apart
+labels=$(cat /sys/bus/iio/devices/iio:device*/in_temp*_label 2>/dev/null)
+for l in $labels; do eval "a_$l=\$(therm_read $l)"; done
+sleep 10
+vals=""
+for l in $labels; do
+  v=$(therm_read $l); eval "a=\$a_$l"
+  case $l in xo_therm|pa_therm1) p INFO "$l ${v:-?} (known unusable)"; continue;; esac
+  if [ -z "$v" ]; then ng "$l unreadable"; continue; fi
+  c=$(awk -v v=$v 'BEGIN{printf "%.1f", v/1000}')
+  if [ "$v" -lt "$THERM_MIN" ] || [ "$v" -gt "$THERM_MAX" ]; then ng "$l $c C out of range (open/short? part removed?)"; continue; fi
+  vals="$vals $l=$v"; extra=""; [ "$v" = "$a" ] && extra=" (same value as 10 s ago)"
+  eval "v_$l=$v"; p OK "$l $c C$extra"
+done
+med=$(for kv in $vals; do echo ${kv#*=}; done | sort -n | awk '{a[NR]=$1} END{print a[int((NR+1)/2)]}')
+for kv in $vals; do v=${kv#*=}; d=$((v - med)); [ ${d#-} -gt 15000 ] && ng "${kv%%=*} differs from the median of the thermistors by $((d / 1000)) C"; done
+# battery
+s=$(rw 0x36 0x06); vc=$(rw 0x36 0x09); cu=$(rw 0x36 0x0A); [ "${cu:-0}" -ge 32768 ] && cu=$((cu - 65536))
+if [ -n "$s" ] && [ -n "$vc" ]; then
+  p OK "battery SOC $((s / 256)) % VCELL $((vc * 5 / 64)) mV current $((cu * 5 / 16)) mA (fuel gauge)"
+  [ "$((vc * 5 / 64))" -lt 3450 ] && ng "VCELL below 3450 mV"
+else ng "fuel gauge unreadable"; fi
+[ -e /var/lib/x1q/charge-hold ] && p INFO "charge hold ON (/var/lib/x1q/charge-hold): battery is not charged"
+# power / services / kernel
+p INFO "USB-C $(cat /run/x1q-usbc.state 2>/dev/null)"
+grep -q '^SINK' /run/x1q-usbc.state 2>/dev/null && p OK "USB-C power: SINK (fed by the hub)" || ng "USB-C power: not SINK"
+for u in x1q-charge x1q-thermal-guard x1q-netwatch x1q-usbc-power x1q-lowbat; do systemctl is-active -q $u && p OK "$u active" || ng "$u not active"; done
+f=$(systemctl --failed --no-legend | wc -l); [ "$f" = 0 ] && p OK "failed units 0" || ng "failed units $f: $(systemctl --failed --no-legend | awk '{print $2}' | tr '\n' ' ')"
+# kernel problems (case-sensitive patterns: "ramoops" in the boot log is not an oops)
+k=$(dmesg | grep -cE 'Host Controller Error|Internal error: Oops|\] Oops|BUG: |watchdog: BUG|Call trace:'); [ "$k" = 0 ] && p OK "kernel: no oops/HCE" || ng "kernel: $k oops/HCE lines (dmesg)"
+g=$(tail -1 "$(ls -t /srv/claude/thermal/guard-*.log 2>/dev/null | head -1)" 2>/dev/null | cut -d' ' -f2-6); p INFO "thermal guard: ${g:-?}"
+echo "== NG $NG"

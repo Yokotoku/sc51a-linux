@@ -1,0 +1,56 @@
+From 8681afb543a58d6c8e2b8d2b1dbe58b130da0475 Mon Sep 17 00:00:00 2001
+From: Yokotoku <Yokotoku@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 09:51:52 +0900
+Subject: [PATCH] x1q: enable USB 3 SuperSpeed on usb_1 with QMP combo PHY
+ (c25)
+
+---
+ .../boot/dts/qcom/sm8250-samsung-x1q.dts      | 35 +++++++++++++++++++
+ 1 file changed, 35 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts b/arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts
+index c7afa17f6..9d80cbb22 100644
+--- a/arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts
+@@ -222,3 +222,38 @@ x1q_sd_card_det: sd-card-det-state {
+ 		bias-disable;
+ 	};
+ };
++
++/*
++ * USB 3 (SuperSpeed) on the Type-C port (c25). sm8250-samsung-common.dtsi limits usb_1 to
++ * USB 2.0; undo that here for x1q only. QMP PHY supplies from the stock SC-51A DT
++ * (ssphy@88e8000: vdd = pm8150_l18 0.912 V, core = pm8150_l9 1.2 V), same as qrb5165-rb5.
++ * No Type-C/PD driver yet (MAX77705 CC logic), so the PHY has no orientation input and uses
++ * the default lane mapping: SuperSpeed may work in one plug orientation only.
++ */
++&apps_rsc {
++	regulators-0 {
++		vreg_l18a_0p92: ldo18 {
++			regulator-name = "vreg_l18a_0p92";
++			regulator-min-microvolt = <880000>;
++			regulator-max-microvolt = <920000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++		};
++	};
++};
++
++&usb_1 {
++	/delete-property/ qcom,select-utmi-as-pipe-clk;
++};
++
++&usb_1_dwc3 {
++	/delete-property/ maximum-speed;
++	phys = <&usb_1_hsphy>, <&usb_1_qmpphy QMP_USB43DP_USB3_PHY>;
++	phy-names = "usb2-phy", "usb3-phy";
++};
++
++&usb_1_qmpphy {
++	vdda-phy-supply = <&vreg_l18a_0p92>;
++	vdda-pll-supply = <&vreg_l9a_1p2>;
++
++	status = "okay";
++};
+-- 
+2.53.0
+

@@ -1,0 +1,62 @@
+diff --git a/Silicon/Qualcomm/KonaPkg/Library/PlatformSecLib/PlatformRegisters.h b/Silicon/Qualcomm/KonaPkg/Library/PlatformSecLib/PlatformRegisters.h
+index bd51e82..3e5b7ea 100644
+--- a/Silicon/Qualcomm/KonaPkg/Library/PlatformSecLib/PlatformRegisters.h
++++ b/Silicon/Qualcomm/KonaPkg/Library/PlatformSecLib/PlatformRegisters.h
+@@ -9,6 +9,14 @@
+ //
+ // WatchDog Timer Registers
+ //
++#define APSS_WDT_RESET_OFFSET          0x4
+ #define APSS_WDT_ENABLE_OFFSET         0x8
++#define APSS_WDT_BARK_TIME_OFFSET      0x10
++#define APSS_WDT_BITE_TIME_OFFSET      0x14
++
++//
++// x1q: 30 s in sleep clock ticks (32764 Hz, 20-bit counter: 32 s at most)
++//
++#define APSS_WDT_BOOT_TIMEOUT          (30 * 32764)
+ 
+ #endif /* _PLATFORM_REGISTERS_H_ */
+diff --git a/Silicon/Qualcomm/KonaPkg/Library/PlatformSecLib/PlatformSec.c b/Silicon/Qualcomm/KonaPkg/Library/PlatformSecLib/PlatformSec.c
+index dcdf351..31e8ae2 100644
+--- a/Silicon/Qualcomm/KonaPkg/Library/PlatformSecLib/PlatformSec.c
++++ b/Silicon/Qualcomm/KonaPkg/Library/PlatformSecLib/PlatformSec.c
+@@ -10,8 +10,14 @@
+ 
+ #include "PlatformRegisters.h"
+ 
++/**
++  x1q (c49, 2026-12-12): upstream turns the watchdog off here, so a hang in UEFI (or in the kernel before its
++  watchdog driver) is final on a device without a power key. Restart it with 30 s instead: UEFI needs less than
++  about 18 s here, and Linux (qcom_wdt) finds it running and takes over. Nothing in UEFI pets it, so staying in a
++  UEFI menu for longer than 30 s resets the device.
++**/
+ VOID
+-DisableWatchDogTimer ()
++StartWatchDogTimer ()
+ {
+   EFI_STATUS                   Status;
+   EFI_MEMORY_REGION_DESCRIPTOR ApssRegion;
+@@ -22,15 +28,19 @@ DisableWatchDogTimer ()
+     return;
+   }
+ 
+-  // Disable WatchDog Timer
++  // Restart WatchDog Timer
+   MmioWrite32 (ApssRegion.Address + APSS_WDT_OFFSET + APSS_WDT_ENABLE_OFFSET, 0x0);
++  MmioWrite32 (ApssRegion.Address + APSS_WDT_OFFSET + APSS_WDT_RESET_OFFSET, 0x1);
++  MmioWrite32 (ApssRegion.Address + APSS_WDT_OFFSET + APSS_WDT_BARK_TIME_OFFSET, APSS_WDT_BOOT_TIMEOUT);
++  MmioWrite32 (ApssRegion.Address + APSS_WDT_OFFSET + APSS_WDT_BITE_TIME_OFFSET, APSS_WDT_BOOT_TIMEOUT);
++  MmioWrite32 (ApssRegion.Address + APSS_WDT_OFFSET + APSS_WDT_ENABLE_OFFSET, 0x1);
+ }
+ 
+ VOID
+ PlatformInitialize ()
+ {
+-  // Disable WatchDog Timer
+-  DisableWatchDogTimer ();
++  // Restart WatchDog Timer
++  StartWatchDogTimer ();
+ 
+   // Set MDP SIDs
+   CONST UINT16 MdpStreams[] = { 0x820, 0x821, 0x822, 0xC20, 0xC21, 0xC22 };

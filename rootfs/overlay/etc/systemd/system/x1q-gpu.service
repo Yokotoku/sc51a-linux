@@ -1,0 +1,14 @@
+[Unit]
+Description=SC-51A: load the Adreno 650 GPU driver (msm) once after boot
+# Needs recovery c28+ (arm-smmu.disable_bypass=0) and the GPU DT (c27+). See docs/gpu.md.
+After=multi-user.target
+ConditionPathExists=/sys/bus/platform/devices/3d00000.gpu
+ConditionKernelCommandLine=arm-smmu.disable_bypass=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/modprobe msm
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,16 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# SC-51A: turn every reboot into "power off + PMIC RTC alarm" (Claude, 2026-11-28, user approval; journal #68).
+# Why: after a warm reboot (PSCI SYSTEM_RESET) the USB hub often comes up on USB 2 only, and the MAX77705
+# keeps its state; a full power-off fixes both (journal #62, #67). RTC wake verified (PON reason 0x04).
+# systemd-shutdown runs this with $1 = reboot | poweroff | halt | kexec just before the final reboot(2).
+# Only "reboot" is changed. If the alarm cannot be set, nothing is done (normal warm reboot).
+# Disable: create /etc/x1q/reboot-warm.
+[ "$1" = reboot ] || exit 0
+[ -e /etc/x1q/reboot-warm ] && exit 0
+A=/sys/class/rtc/rtc0/wakealarm
+echo 0 > "$A" 2>/dev/null || exit 0
+echo +30 > "$A" 2>/dev/null || exit 0
+[ -n "$(cat "$A" 2>/dev/null)" ] || exit 0
+echo "x1q-reboot-powercycle: reboot -> power off, RTC alarm +30 s ($(cat "$A"))" > /dev/kmsg
+exec /usr/bin/systemctl poweroff -ff

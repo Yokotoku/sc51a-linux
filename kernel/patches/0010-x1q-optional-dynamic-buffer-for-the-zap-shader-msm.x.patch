@@ -1,0 +1,118 @@
+From 6962dcbc9c82421c6da45b907423317b1d4b236b Mon Sep 17 00:00:00 2001
+From: Yokotoku <Yokotoku@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 13:23:13 +0900
+Subject: [PATCH] x1q: optional dynamic buffer for the zap shader
+ (msm.x1q_zap_dma)
+
+---
+ drivers/gpu/drm/msm/adreno/adreno_gpu.c | 64 ++++++++++++++++++-------
+ 1 file changed, 47 insertions(+), 17 deletions(-)
+
+diff --git a/drivers/gpu/drm/msm/adreno/adreno_gpu.c b/drivers/gpu/drm/msm/adreno/adreno_gpu.c
+index 29c59899f..c00d3b4ea 100644
+--- a/drivers/gpu/drm/msm/adreno/adreno_gpu.c
++++ b/drivers/gpu/drm/msm/adreno/adreno_gpu.c
+@@ -6,6 +6,7 @@
+  * Copyright (c) 2014 The Linux Foundation. All rights reserved.
+  */
+ 
++#include <linux/dma-mapping.h>
+ #include <linux/ascii85.h>
+ #include <linux/interconnect.h>
+ #include <linux/firmware/qcom/qcom_scm.h>
+@@ -27,6 +28,17 @@ module_param(address_space_size, ullong, 0600);
+ 
+ static bool zap_available = true;
+ 
++/*
++ * x1q (SC-51A): load the zap shader into a kernel-allocated contiguous buffer instead of the
++ * DT "gpu_mem" carveout. On Samsung SM8250 firmware the secure world resets the SoC when the
++ * zap is placed in the carveout (observed on the sibling Galaxy S20 FE by the r8q-arch project);
++ * the stock kgsl loads it into dynamically allocated memory. Own implementation of that idea.
++ * The buffer is intentionally kept after a successful authentication (owned by the secure world).
++ */
++static bool x1q_zap_dma;
++MODULE_PARM_DESC(x1q_zap_dma, "x1q: load the zap shader into a dma_alloc_coherent buffer instead of the DT memory-region");
++module_param(x1q_zap_dma, bool, 0400);
++
+ static int zap_shader_load_mdt(struct msm_gpu *gpu, const char *fwname,
+ 		u32 pasid)
+ {
+@@ -51,12 +63,16 @@ static int zap_shader_load_mdt(struct msm_gpu *gpu, const char *fwname,
+ 		return -ENODEV;
+ 	}
+ 
+-	ret = of_reserved_mem_region_to_resource(np, 0, &r);
+-	if (ret) {
+-		zap_available = false;
+-		return ret;
++	if (x1q_zap_dma) {
++		mem_phys = 0;	/* allocated once the size is known */
++	} else {
++		ret = of_reserved_mem_region_to_resource(np, 0, &r);
++		if (ret) {
++			zap_available = false;
++			return ret;
++		}
++		mem_phys = r.start;
+ 	}
+-	mem_phys = r.start;
+ 
+ 	/*
+ 	 * Check for a firmware-name property.  This is the new scheme
+@@ -107,18 +123,31 @@ static int zap_shader_load_mdt(struct msm_gpu *gpu, const char *fwname,
+ 		goto out;
+ 	}
+ 
+-	if (mem_size > resource_size(&r)) {
+-		DRM_DEV_ERROR(dev,
+-			"memory region is too small to load the MDT\n");
+-		ret = -E2BIG;
+-		goto out;
+-	}
++	if (x1q_zap_dma) {
++		dma_addr_t dma;
+ 
+-	/* Allocate memory for the firmware image */
+-	mem_region = memremap(mem_phys, mem_size,  MEMREMAP_WC);
+-	if (!mem_region) {
+-		ret = -ENOMEM;
+-		goto out;
++		mem_region = dma_alloc_coherent(dev, PAGE_ALIGN(mem_size), &dma, GFP_KERNEL);
++		if (!mem_region) {
++			ret = -ENOMEM;
++			goto out;
++		}
++		mem_phys = dma;
++		DRM_DEV_INFO(dev, "x1q: zap buffer dma_alloc_coherent %pad (%zd bytes, iommu=%s)\n",
++			     &dma, mem_size, device_iommu_mapped(dev) ? "yes" : "no");
++	} else {
++		if (mem_size > resource_size(&r)) {
++			DRM_DEV_ERROR(dev,
++				"memory region is too small to load the MDT\n");
++			ret = -E2BIG;
++			goto out;
++		}
++
++		/* Allocate memory for the firmware image */
++		mem_region = memremap(mem_phys, mem_size,  MEMREMAP_WC);
++		if (!mem_region) {
++			ret = -ENOMEM;
++			goto out;
++		}
+ 	}
+ 
+ 	/*
+@@ -158,7 +187,8 @@ static int zap_shader_load_mdt(struct msm_gpu *gpu, const char *fwname,
+ 		DRM_DEV_ERROR(dev, "Unable to authorize the image\n");
+ 
+ out:
+-	if (mem_region)
++	/* x1q_zap_dma: the buffer is never freed (the secure world may own it after auth) */
++	if (mem_region && !x1q_zap_dma)
+ 		memunmap(mem_region);
+ 
+ 	release_firmware(fw);
+-- 
+2.53.0
+

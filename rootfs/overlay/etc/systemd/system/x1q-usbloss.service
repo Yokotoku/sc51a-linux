@@ -1,0 +1,12 @@
+[Unit]
+Description=SC-51A: power off when USB-C power is gone for 3 min; USB power (or the RTC after 1 h) starts it again
+After=local-fs.target srv.mount x1q-usbc-power.service
+
+[Service]
+EnvironmentFile=-/etc/default/x1q-usbloss
+ExecStart=/bin/sh /usr/local/sbin/x1q-usbloss
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

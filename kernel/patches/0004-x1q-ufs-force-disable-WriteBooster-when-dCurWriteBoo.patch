@@ -1,0 +1,46 @@
+From 80d8cbae6bf48df9f73f760a87cdbe452d5c1058 Mon Sep 17 00:00:00 2001
+From: Yokotoku <Yokotoku@users.noreply.github.com>
+Date: Fri, 20 Nov 2026 21:15:22 +0900
+Subject: [PATCH 4/5] x1q: ufs: force-disable WriteBooster when
+ dCurWriteBoosterBufferSize cannot be read (c15)
+
+On SC-51A the UFS device rejects the QUERY_ATTR_IDN_CURR_WB_BUFF_SIZE read
+on every attempt; ufshcd_wb_need_flush() runs on each runtime suspend, so
+the log gets ~70 error lines per minute (6000+ per 1.5 h idle). Disable WB
+(performance-only feature) after the first failure so the query stops.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/ufs/core/ufshcd.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/drivers/ufs/core/ufshcd.c b/drivers/ufs/core/ufshcd.c
+index 0a9366f21..662a981ca 100644
+--- a/drivers/ufs/core/ufshcd.c
++++ b/drivers/ufs/core/ufshcd.c
+@@ -6407,6 +6407,8 @@ int ufshcd_wb_set_resize_en(struct ufs_hba *hba, enum wb_resize_en en_mode)
+ 	return ret;
+ }
+ 
++static void ufshcd_wb_force_disable(struct ufs_hba *hba);
++
+ static bool ufshcd_wb_curr_buff_threshold_check(struct ufs_hba *hba,
+ 						u32 avail_buf)
+ {
+@@ -6421,6 +6423,13 @@ static bool ufshcd_wb_curr_buff_threshold_check(struct ufs_hba *hba,
+ 	if (ret) {
+ 		dev_err(hba->dev, "%s: dCurWriteBoosterBufferSize read failed %d\n",
+ 			__func__, ret);
++		/*
++		 * x1q (SC-51A): the device rejects this query every time
++		 * ("unexpected response in Query RSP"), and the check runs on
++		 * every runtime suspend, flooding the log (~70 err lines/min).
++		 * WriteBooster is only a write-performance cache: give up on it.
++		 */
++		ufshcd_wb_force_disable(hba);
+ 		return false;
+ 	}
+ 
+-- 
+2.53.0
+

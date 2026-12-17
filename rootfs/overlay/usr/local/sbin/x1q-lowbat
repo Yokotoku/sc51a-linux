@@ -1,0 +1,85 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: MIT
+# SC-51A low-battery shutdown (Claude, 2026-11-26, user request).
+# Why: if the USB-C power does not come back (power outage, or the hub's PD stuck: journal #56), the phone runs
+# on battery until it dies. Deep discharge harms the cell, and a hard power loss can damage the file systems.
+# Rule (every IV s; fuel gauge MAX77705 FG at I2C 0x36, read-only via i2c-read-words):
+#   discharging (current <= DISCHG_MA) AND (SOC <= SOC_MIN or VCELL <= VCELL_MIN) on N_LOW samples in a row
+#   -> clean poweroff.  VCELL <= VCELL_EMERG on N_EMERG samples in a row -> poweroff at once.
+# Not before GRACE s after boot. Fuel gauge unreadable -> no action (logged).
+# DRY=1 env or the file /srv/claude/lowbat.dryrun: log "WOULD POWEROFF" only.
+# Power return (c33 kernel patch 0013, user decision 2026-11-28): if NO USB-C power is present at the
+# shutdown (x1q-usbc-power state "vbus=0"), keep the PMIC cable-power trigger, so the phone powers on by
+# itself when the power comes back. With power present (or the state unknown) the phone stays off as
+# before (otherwise the PMIC would power straight back on): turn it on with the power key.
+# Log: /srv/claude/power/lowbat-<boot>.log (state every 10 min, and every decision).
+import glob, os, subprocess, time
+
+R = "/usr/local/lib/x1q/i2c-read-words"; BUS = "/dev/i2c-0"
+IV = int(os.environ.get("IV", "30")); GRACE = 120; N_LOW = 3; N_EMERG = 2; STATUS_EVERY = 20
+SOC_MIN = int(os.environ.get("SOC_MIN", "15")); VCELL_MIN = int(os.environ.get("VCELL_MIN", "3450"))
+VCELL_EMERG = int(os.environ.get("VCELL_EMERG", "3350")); DISCHG_MA = int(os.environ.get("DISCHG_MA", "-30"))
+boot = open("/proc/sys/kernel/random/boot_id").read()[:8]
+d = "/srv/claude/power" if os.path.ismount("/srv") else "/run/x1q"
+os.makedirs(d, exist_ok=True)
+LOG = open(f"{d}/lowbat-{boot}.log", "a", buffering=1)
+
+def up(): return float(open("/proc/uptime").read().split()[0])
+def log(m):
+    LOG.write(f"{up():.0f} {m}\n"); LOG.flush(); os.fsync(LOG.fileno())
+
+def fg():
+    r = subprocess.run([R, BUS, "0x36", "0x06", "0x09", "0x0A"], capture_output=True, text=True, timeout=10)
+    v = {}
+    for line in r.stdout.splitlines():
+        if "dec=" in line: v[line.split()[0]] = int(line.split("dec=")[1].split()[0])
+    if len(v) != 3: return None
+    soc = v["reg=0x06"] / 256; mv = v["reg=0x09"] * 5 // 64
+    cur = v["reg=0x0a"]; cur = cur - 65536 if cur >= 32768 else cur
+    return soc, mv, cur * 5 // 16
+
+def cbl_keep_if_no_power():
+    try: st = open("/run/x1q-usbc.state").read()
+    except OSError: st = ""
+    knobs = glob.glob("/sys/bus/platform/devices/*pon@800/x1q_cbl_on_poweroff")
+    if " vbus=0" not in st: return f"no (USB power present or unknown: {st.strip() or '?'})"
+    if not knobs: return "no (kernel without x1q_cbl_on_poweroff)"
+    try:
+        with open(knobs[0], "w") as f: f.write("1")
+        return "yes (CBL trigger kept, no USB power now)"
+    except OSError as e: return f"no ({e})"
+
+def dry(): return os.environ.get("DRY") == "1" or os.path.exists("/srv/claude/lowbat.dryrun")
+
+log(f"# start iv={IV} grace={GRACE} soc_min={SOC_MIN} vcell_min={VCELL_MIN} vcell_emerg={VCELL_EMERG} "
+    f"n_low={N_LOW} n_emerg={N_EMERG} dischg_ma={DISCHG_MA} dry={dry()}")
+n = 0; low = 0; emerg = 0; bad = False
+while True:
+    s = fg(); t = up()
+    if s is None:
+        if not bad: log("fuel gauge unreadable: no action"); bad = True
+        time.sleep(IV); continue
+    bad = False; soc, mv, ma = s
+    dis = ma <= DISCHG_MA
+    low = low + 1 if dis and (soc <= SOC_MIN or mv <= VCELL_MIN) else 0
+    emerg = emerg + 1 if dis and mv <= VCELL_EMERG else 0
+    if n % STATUS_EVERY == 0 or low or emerg:
+        log(f"STATUS soc={soc:.1f}% vcell={mv}mV cur={ma:+d}mA discharging={int(dis)} low={low} emerg={emerg}")
+    if t >= GRACE and (low >= N_LOW or emerg >= N_EMERG):
+        why = "emergency vcell" if emerg >= N_EMERG else "low battery"
+        if dry():
+            log(f"WOULD POWEROFF ({why}) soc={soc:.1f}% vcell={mv}mV cur={ma:+d}mA (dry-run)")
+            low = emerg = 0
+        else:
+            log(f"POWEROFF ({why}) soc={soc:.1f}% vcell={mv}mV cur={ma:+d}mA")
+            subprocess.run(["logger", "-t", "x1q-lowbat", f"poweroff: {why} soc={soc:.1f}% vcell={mv}mV"])
+            try:                    # never come back by itself on a low battery (x1q-usbc-power may set an RTC alarm)
+                with open("/sys/class/rtc/rtc0/wakealarm", "w") as f: f.write("0")
+            except OSError: pass
+            keep = cbl_keep_if_no_power()
+            log(f"power-on when USB power returns: {keep}")
+            os.sync()
+            subprocess.run(["systemctl", "poweroff"])
+            time.sleep(600)
+    n += 1
+    time.sleep(IV)

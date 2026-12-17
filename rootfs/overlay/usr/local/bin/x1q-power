@@ -1,0 +1,69 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: MIT
+"""x1q-power: power used by the phone itself (SC-51A), read from the MAX77705 fuel gauge. Read-only.
+usage: x1q-power [SECONDS=10]      average over SECONDS (1-3600)
+       x1q-power [SECONDS] -- COMMAND...   average while COMMAND runs (SECONDS is ignored)
+The USB hub and what is plugged into it are NOT included (the hub feeds them). Not calibrated. docs/power.md"""
+import os, subprocess, sys, time
+
+TOOL = "/usr/local/lib/x1q/i2c-read-words"
+# register, unit per bit (mA or mV), signed; units as in drivers/hwmon/max77705-hwmon.c
+REGS = [("isys", "0x43", .3125, 1), ("vsys", "0xB1", .15625, 0), ("vbyp", "0xB3", .427246, 0),
+        ("iin", "0xD0", .125, 1), ("ibat", "0x0A", .3125, 1), ("vbat", "0x09", .078125, 0)]
+PRE = [] if os.geteuid() == 0 else ["sudo", "-n"]
+
+
+def sample():
+    r = subprocess.run(PRE + [TOOL, "/dev/i2c-0", "0x36"] + [x[1] for x in REGS], capture_output=True, text=True)
+    lines = r.stdout.splitlines()
+    if len(lines) != len(REGS) or any("dec=" not in l for l in lines):
+        return None
+    v = {}
+    for (name, _, unit, signed), l in zip(REGS, lines):
+        n = int(l.split("dec=")[1])
+        v[name] = (n - 65536 if signed and n > 32767 else n) * unit
+    return (v["iin"] * v["vbyp"] / 1e6, v["isys"] * v["vsys"] / 1e6, v["ibat"] * v["vbat"] / 1e6)
+
+
+def main():
+    a = sys.argv[1:]
+    cmd = None
+    if "--" in a:
+        i = a.index("--")
+        cmd, a = a[i + 1:], a[:i]
+    try:
+        sec = float(a[0]) if a else 10.0
+    except ValueError:
+        sec = 0
+    if len(a) > 1 or not 1 <= sec <= 3600 or cmd == []:
+        sys.exit(__doc__)
+    try:
+        p = subprocess.Popen(cmd) if cmd else None
+    except OSError as e:
+        sys.exit(f"x1q-power: {e}")
+    got, bad, t0 = [], 0, time.monotonic()
+    try:
+        while True:
+            s = sample()
+            if s:
+                got.append(s)
+            else:
+                bad += 1
+            if (p.poll() is not None) if p else (time.monotonic() - t0 >= sec):
+                break
+            time.sleep(.5)
+    except KeyboardInterrupt:
+        if p:
+            p.wait()
+    dt = time.monotonic() - t0
+    if not got:
+        sys.exit("x1q-power: cannot read the fuel gauge (root or sudo needed)")
+    inp, sysp, bat = (sum(x[i] for x in got) / len(got) for i in range(3))
+    print(f"phone {sysp:.2f} W (max {max(x[1] for x in got):.2f})  USB input {inp:.2f} W  "
+          f"battery {bat:+.2f} W  {sysp * dt / 3600 * 1000:.1f} mWh in {dt:.0f} s, {len(got)} samples" +
+          (f", {bad} read errors" if bad else ""))
+    print("(without the hub and its devices; battery + = charging, - = discharging)")
+    sys.exit(p.returncode if p and p.returncode and p.returncode > 0 else 0)
+
+
+main()

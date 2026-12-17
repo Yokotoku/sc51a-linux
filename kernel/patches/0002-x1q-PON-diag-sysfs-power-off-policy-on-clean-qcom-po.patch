@@ -1,0 +1,226 @@
+From b855b84d7e6af1d46aaedd18c6d1c150c9e7bc69 Mon Sep 17 00:00:00 2001
+From: Yokotoku <Yokotoku@users.noreply.github.com>
+Date: Fri, 20 Nov 2026 18:18:37 +0900
+Subject: [PATCH 2/5] x1q: PON diag sysfs + power-off policy on clean qcom-pon
+ (c08)
+
+Re-applies the c06 diagnostics (x1q_probe / x1q_pshold) and the c07
+power-off policy (disable CBLPWR trigger on SYS_POWER_OFF, restore and
+log PON/POFF reasons at boot) without the legacy EXPERIMENTAL v44-v50
+patch: no pm8009 pmic@a node, no skip-revid, pm8941-pwrkey back to
+mainline (supports_ps_hold_poff_config = true).
+
+Only the SID 0 (PM8150) PON instance gets the x1q additions.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/power/reset/qcom-pon.c | 172 +++++++++++++++++++++++++++++++++
+ 1 file changed, 172 insertions(+)
+
+diff --git a/drivers/power/reset/qcom-pon.c b/drivers/power/reset/qcom-pon.c
+index 7e108982a..a0f880839 100644
+--- a/drivers/power/reset/qcom-pon.c
++++ b/drivers/power/reset/qcom-pon.c
+@@ -11,6 +11,7 @@
+ #include <linux/reboot.h>
+ #include <linux/reboot-mode.h>
+ #include <linux/regmap.h>
++#include <linux/spmi.h>
+ 
+ #define PON_SOFT_RB_SPARE		0x8f
+ 
+@@ -25,6 +26,7 @@ struct qcom_pon {
+ 	u32 baseaddr;
+ 	struct reboot_mode_driver reboot_mode;
+ 	long reason_shift;
++	struct notifier_block x1q_nb;
+ };
+ 
+ static int qcom_pon_reboot_mode_write(struct reboot_mode_driver *reboot,
+@@ -44,6 +46,168 @@ static int qcom_pon_reboot_mode_write(struct reboot_mode_driver *reboot,
+ 	return ret;
+ }
+ 
++/*
++ * x1q (SC-51A) PON diagnostics (Claude c06).
++ *
++ * Raw SPMI access to the PON block (0x800) of any SID through the same
++ * controller as the pmic@0 PON device, so we can see which PMICs answer and
++ * set their PS_HOLD reset type from userspace before a PSCI SYSTEM_OFF.
++ *
++ *   x1q_probe  (RO): per SID 0..11: PON type/subtype, PS_HOLD_RESET_CTL
++ *                    (0x85A) and PS_HOLD_RESET_CTL2 (0x85B), or the error.
++ *   x1q_pshold (WO): "<type> <sid> [<sid>...]", e.g. "4 0 2 4".
++ *                    Per SID: CTL2=0, wait, CTL=<type>, CTL2=0x80, read back.
++ *                    type: 1 = warm reset, 4 = shutdown, 7 = hard reset.
++ */
++#define X1Q_PON_BASE		0x800
++#define X1Q_PON_TYPE		0x04
++#define X1Q_PON_SUBTYPE		0x05
++#define X1Q_PS_HOLD_CTL		0x5a
++#define X1Q_PS_HOLD_CTL2	0x5b
++#define X1Q_PS_HOLD_EN		0x80
++#define X1Q_MAX_SID		12
++
++static int x1q_spmi_rw(struct device *dev, u8 sid, u16 reg, u8 *val, bool write)
++{
++	struct spmi_device *sdev = to_spmi_device(dev->parent);
++	struct spmi_device tmp = { .ctrl = sdev->ctrl, .usid = sid };
++	u16 addr = X1Q_PON_BASE + reg;
++
++	if (write)
++		return spmi_ext_register_writel(&tmp, addr, val, 1);
++	return spmi_ext_register_readl(&tmp, addr, val, 1);
++}
++
++static ssize_t x1q_probe_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	ssize_t len = 0;
++	u8 sid, type, sub, ctl, ctl2;
++	int ret;
++
++	for (sid = 0; sid < X1Q_MAX_SID; sid++) {
++		ret = x1q_spmi_rw(dev, sid, X1Q_PON_SUBTYPE, &sub, false);
++		if (ret) {
++			len += sysfs_emit_at(buf, len, "sid=%u err=%d\n", sid, ret);
++			continue;
++		}
++		type = ctl = ctl2 = 0xff;
++		x1q_spmi_rw(dev, sid, X1Q_PON_TYPE, &type, false);
++		x1q_spmi_rw(dev, sid, X1Q_PS_HOLD_CTL, &ctl, false);
++		x1q_spmi_rw(dev, sid, X1Q_PS_HOLD_CTL2, &ctl2, false);
++		len += sysfs_emit_at(buf, len,
++				     "sid=%u type=%02x subtype=%02x 85A=%02x 85B=%02x\n",
++				     sid, type, sub, ctl, ctl2);
++	}
++	return len;
++}
++
++static ssize_t x1q_pshold_store(struct device *dev, struct device_attribute *attr,
++				const char *buf, size_t count)
++{
++	char tmp[64], *p = tmp, *tok;
++	unsigned int type, sid;
++	u8 v, ctl, ctl2;
++	int ret, r1, r2, r3;
++
++	strscpy(tmp, buf, sizeof(tmp));
++	tok = strsep(&p, " \t\n");
++	if (!tok || kstrtouint(tok, 0, &type) || type > 7)
++		return -EINVAL;
++
++	while ((tok = strsep(&p, " \t\n"))) {
++		if (!*tok)
++			continue;
++		if (kstrtouint(tok, 0, &sid) || sid >= X1Q_MAX_SID)
++			return -EINVAL;
++
++		v = 0;
++		r1 = x1q_spmi_rw(dev, sid, X1Q_PS_HOLD_CTL2, &v, true);
++		usleep_range(100, 1000);
++		v = type;
++		r2 = x1q_spmi_rw(dev, sid, X1Q_PS_HOLD_CTL, &v, true);
++		v = X1Q_PS_HOLD_EN;
++		r3 = x1q_spmi_rw(dev, sid, X1Q_PS_HOLD_CTL2, &v, true);
++		usleep_range(100, 1000);
++		ctl = ctl2 = 0xff;
++		ret = x1q_spmi_rw(dev, sid, X1Q_PS_HOLD_CTL, &ctl, false);
++		x1q_spmi_rw(dev, sid, X1Q_PS_HOLD_CTL2, &ctl2, false);
++		dev_info(dev, "x1q pshold sid=%u type=%u w=%d/%d/%d rb=%d 85A=%02x 85B=%02x\n",
++			 sid, type, r1, r2, r3, ret, ctl, ctl2);
++	}
++	return count;
++}
++
++static DEVICE_ATTR_RO(x1q_probe);
++static DEVICE_ATTR_WO(x1q_pshold);
++
++/*
++ * x1q (SC-51A) power-off policy (Claude c07).
++ *
++ * PSCI SYSTEM_OFF does power the PMIC off (POFF_REASON = PS_HOLD), but with
++ * USB-C power present the PM8150 immediately powers back on because the
++ * CBLPWR_N trigger is enabled in PON_TRIGGER_EN (0x80), PON_REASON1 = CBL.
++ *
++ *  - On SYS_POWER_OFF only: clear CBLPWR_N in PON_TRIGGER_EN so that an
++ *    intentional shutdown stays off until the power key is pressed.
++ *  - At boot: restore CBLPWR_N, and log the PON / POFF reasons.
++ *
++ * Bit layout (downstream qpnp-power-on, matches the observed reason regs):
++ * SMPL=1 RTC=2 DC=3 USB=4 PON1=5 CBLPWR_N=6 KPDPWR_N=7.
++ */
++#define X1Q_PON_TRIGGER_EN	0x80
++#define X1Q_PON_CBLPWR		BIT(6)
++#define X1Q_PON_REASON1		0xc0
++#define X1Q_WARM_RESET_REASON1	0xc2
++#define X1Q_ON_REASON		0xc4
++#define X1Q_POFF_REASON1	0xc5
++#define X1Q_OFF_REASON		0xc7
++
++static int x1q_pon_poweroff_notify(struct notifier_block *nb, unsigned long code,
++				   void *unused)
++{
++	struct qcom_pon *pon = container_of(nb, struct qcom_pon, x1q_nb);
++	unsigned int val = 0xff;
++	int ret;
++
++	if (code != SYS_POWER_OFF)
++		return NOTIFY_DONE;
++
++	ret = regmap_update_bits(pon->regmap, pon->baseaddr + X1Q_PON_TRIGGER_EN,
++				 X1Q_PON_CBLPWR, 0);
++	regmap_read(pon->regmap, pon->baseaddr + X1Q_PON_TRIGGER_EN, &val);
++	dev_emerg(pon->dev, "x1q poweroff: CBLPWR trigger disabled ret=%d trigger_en=%02x\n",
++		  ret, val);
++	return NOTIFY_DONE;
++}
++
++static void x1q_pon_boot_policy(struct qcom_pon *pon)
++{
++	unsigned int r[5] = { 0xff, 0xff, 0xff, 0xff, 0xff };
++	unsigned int trig = 0xff;
++	int ret;
++
++	regmap_read(pon->regmap, pon->baseaddr + X1Q_PON_REASON1, &r[0]);
++	regmap_read(pon->regmap, pon->baseaddr + X1Q_WARM_RESET_REASON1, &r[1]);
++	regmap_read(pon->regmap, pon->baseaddr + X1Q_ON_REASON, &r[2]);
++	regmap_read(pon->regmap, pon->baseaddr + X1Q_POFF_REASON1, &r[3]);
++	regmap_read(pon->regmap, pon->baseaddr + X1Q_OFF_REASON, &r[4]);
++	dev_info(pon->dev,
++		 "x1q boot: pon_reason=%02x%s%s%s warm_reset=%02x on=%02x poff_reason=%02x%s%s off=%02x\n",
++		 r[0], r[0] & BIT(7) ? " KPD" : "", r[0] & BIT(6) ? " CBL" : "",
++		 r[0] & BIT(0) ? " HARD_RESET" : "", r[1], r[2], r[3],
++		 r[3] & BIT(1) ? " PS_HOLD" : "", r[3] & BIT(7) ? " KPDPWR_HOLD" : "", r[4]);
++
++	ret = regmap_update_bits(pon->regmap, pon->baseaddr + X1Q_PON_TRIGGER_EN,
++				 X1Q_PON_CBLPWR, X1Q_PON_CBLPWR);
++	regmap_read(pon->regmap, pon->baseaddr + X1Q_PON_TRIGGER_EN, &trig);
++	dev_info(pon->dev, "x1q boot: CBLPWR trigger restored ret=%d trigger_en=%02x\n", ret, trig);
++
++	pon->x1q_nb.notifier_call = x1q_pon_poweroff_notify;
++	ret = register_reboot_notifier(&pon->x1q_nb);
++	if (ret)
++		dev_warn(pon->dev, "x1q poweroff notifier failed %d\n", ret);
++}
++
+ static int qcom_pon_probe(struct platform_device *pdev)
+ {
+ 	struct qcom_pon *pon;
+@@ -82,6 +246,14 @@ static int qcom_pon_probe(struct platform_device *pdev)
+ 
+ 	platform_set_drvdata(pdev, pon);
+ 
++	/* x1q: only for the primary PMIC (SID 0) PON. */
++	if (to_spmi_device(pdev->dev.parent)->usid == 0) {
++		if (device_create_file(&pdev->dev, &dev_attr_x1q_probe) ||
++		    device_create_file(&pdev->dev, &dev_attr_x1q_pshold))
++			dev_warn(&pdev->dev, "x1q diag attrs failed\n");
++		x1q_pon_boot_policy(pon);
++	}
++
+ 	return devm_of_platform_populate(&pdev->dev);
+ }
+ 
+-- 
+2.53.0
+

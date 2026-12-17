@@ -1,0 +1,17 @@
+# Wired LAN over a USB adapter (tested: RTL8153, r8152). IPv6 is off because the firewall does not cover it.
+[Match]
+Name=eth0 enx*
+
+[Network]
+DHCP=ipv4
+LinkLocalAddressing=no
+IPv6AcceptRA=no
+
+[DHCPv4]
+ClientIdentifier=mac
+UseDNS=yes
+SendHostname=yes
+Hostname=sc51a
+
+[Link]
+RequiredFamilyForOnline=ipv4

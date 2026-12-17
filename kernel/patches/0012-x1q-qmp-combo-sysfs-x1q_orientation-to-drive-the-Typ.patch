@@ -1,0 +1,87 @@
+From ce28be1e445e8427ae11e81af376736cd17a0707 Mon Sep 17 00:00:00 2001
+From: Yokotoku <Yokotoku@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 23:31:47 +0900
+Subject: [PATCH] x1q: qmp-combo: sysfs x1q_orientation to drive the Type-C
+ orientation switch from userspace (c31)
+
+No MAX77705 Type-C port driver exists, so the QMP combo PHY's orientation
+switch is never called and SuperSpeed works in one plug orientation only.
+x1q-usbc-power reads the CC pin from the MAX77705 and writes normal/reverse
+here, which runs qmp_combo_typec_switch_set().
+---
+ drivers/phy/qualcomm/phy-qcom-qmp-combo.c | 52 ++++++++++++++++++++++-
+ 1 file changed, 51 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/phy/qualcomm/phy-qcom-qmp-combo.c b/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
+index 2190073ae..9b1164797 100644
+--- a/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
++++ b/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
+@@ -4521,6 +4521,49 @@ static void qmp_combo_typec_mux_unregister(void *data)
+ 	typec_mux_unregister(qmp->mux);
+ }
+ 
++/*
++ * x1q (SC-51A): there is no Type-C port driver for the MAX77705, so nothing calls the orientation
++ * switch and SuperSpeed works in one plug orientation only. Userspace reads the CC pin from the
++ * MAX77705 (x1q-usbc-power) and writes "normal" (CC1) or "reverse" (CC2) here; this runs the
++ * driver's own switch routine (USB power off, PHY re-init with the other lane select, power on).
++ */
++static ssize_t x1q_orientation_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct qmp_combo *qmp = dev_get_drvdata(dev);
++
++	switch (qmp->orientation) {
++	case TYPEC_ORIENTATION_NORMAL:	return sysfs_emit(buf, "normal\n");
++	case TYPEC_ORIENTATION_REVERSE:	return sysfs_emit(buf, "reverse\n");
++	default:			return sysfs_emit(buf, "none\n");
++	}
++}
++
++static ssize_t x1q_orientation_store(struct device *dev, struct device_attribute *attr,
++				     const char *buf, size_t count)
++{
++	struct qmp_combo *qmp = dev_get_drvdata(dev);
++	enum typec_orientation o;
++	int ret;
++
++	if (sysfs_streq(buf, "normal"))
++		o = TYPEC_ORIENTATION_NORMAL;
++	else if (sysfs_streq(buf, "reverse"))
++		o = TYPEC_ORIENTATION_REVERSE;
++	else
++		return -EINVAL;
++
++	ret = qmp_combo_typec_switch_set(qmp->sw, o);
++	dev_info(dev, "x1q: orientation set to %s (ret=%d)\n",
++		 o == TYPEC_ORIENTATION_REVERSE ? "reverse" : "normal", ret);
++	return ret ? ret : count;
++}
++static DEVICE_ATTR_RW(x1q_orientation);
++
++static void qmp_combo_x1q_orientation_remove(void *data)
++{
++	device_remove_file(data, &dev_attr_x1q_orientation);
++}
++
+ static int qmp_combo_typec_register(struct qmp_combo *qmp)
+ {
+ 	struct typec_switch_desc sw_desc = {};
+@@ -4550,7 +4593,14 @@ static int qmp_combo_typec_register(struct qmp_combo *qmp)
+ 		return PTR_ERR(qmp->mux);
+ 	}
+ 
+-	return devm_add_action_or_reset(dev, qmp_combo_typec_mux_unregister, qmp);
++	ret = devm_add_action_or_reset(dev, qmp_combo_typec_mux_unregister, qmp);
++	if (ret)
++		return ret;
++
++	ret = device_create_file(dev, &dev_attr_x1q_orientation);
++	if (ret)
++		return ret;
++	return devm_add_action_or_reset(dev, qmp_combo_x1q_orientation_remove, dev);
+ }
+ #else
+ static int qmp_combo_typec_register(struct qmp_combo *qmp)
+-- 
+2.53.0
+

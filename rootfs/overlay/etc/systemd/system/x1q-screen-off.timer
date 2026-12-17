@@ -1,0 +1,9 @@
+[Unit]
+Description=SC-51A: blank the OLED 2 minutes after boot (boot log stays visible until then)
+
+[Timer]
+OnBootSec=2min
+Unit=x1q-screen-off.service
+
+[Install]
+WantedBy=timers.target

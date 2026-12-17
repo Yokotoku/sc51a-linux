@@ -1,0 +1,183 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: MIT
+# SC-51A network watchdog (Claude, 2026-11-29, user request: "USB やネットワーク周りの自動復旧").
+# x1q-usbc-power handles "no USB device" and "USB 2 only". This one handles the case where the USB LAN
+# adapter (r8152) is there but the network does not work:
+#   LAN bad = no DHCP address on enx*, or no default gateway, or the gateway does not answer a DNS query
+#   (the firewall blocks ping to the home LAN; DNS to the router is allowed, docs/network.md).
+#   LAN bad for STEP1_S  -> networkctl reconfigure <if>             (at most every RETRY_S)
+#   LAN bad for STEP2_S  -> re-attach the USB adapter (authorized 0/1)  (at most every RETRY_S)
+#   LAN bad for CYCLE_S  -> systemctl reboot (= power off + RTC wake, x1q-reboot-powercycle),
+#                           at most once per CYCLE_GAP_S (stamp in /srv), never while an inhibitor blocks it.
+#   Tailscale: LAN OK but tailscaled not "Running" for TS_S -> restart tailscaled (at most every TS_RETRY_S).
+# Wi-Fi (wlan0, work-bench adapter, docs/wifi.md, 2026-11-30): while wlan0 reaches its gateway the phone is
+# reachable, so the power cycle is not done (steps 1 and 2 for the wired adapter still are), and with no wired
+# adapter at all a working Wi-Fi counts as "network OK" for the Tailscale check.
+# While Wi-Fi works and the wired adapter has no carrier (cable unplugged, Wi-Fi operation), steps 1 and 2 are
+# skipped too. Wired LAN not OK and wlan0 present but not OK for WLAN_S -> restart wpa_supplicant@wlan0
+# (at most every RETRY_S).
+# A dead router also looks like "LAN bad": then the phone power-cycles once per CYCLE_GAP_S, which is harmless.
+# No network at all (added 2026-12-04, journal #109/#110): no wired adapter (no enx) and Wi-Fi not OK (or no wlan0).
+# Seen 2026-12-03: the hub's USB 2 side and the Wi-Fi adapter vanished while the hub's USB 3 side stayed, so
+# x1q-usbc-power saw USB devices and did nothing, and the wired-LAN steps above need an enx interface.
+#   none for ALL_REENUM_S -> USB 2 root port off/on (the hub's USB 2 side re-attaches)  (at most every RETRY_S)
+#   none for ALL_CYCLE_S  -> the same power cycle as above (same stamp, gap and inhibitor check)
+# The power-cycle stamp is removed once some network has worked for NET_OK_S after a boot, so a new outage gets
+# its own power cycle; a cycle that did not help (e.g. the router is down) still waits CYCLE_GAP_S.
+# Timings can be overridden by environment variables (for tests): NETWATCH_ALL_REENUM_S, NETWATCH_ALL_CYCLE_S.
+# Disable actions (log only): /srv/claude/netwatch.disable. Log: /srv/claude/net/netwatch-<boot>.log.
+import glob, json, os, re, socket, struct, subprocess, time
+
+IV = 30; STEP1_S = 180; STEP2_S = 480; CYCLE_S = 1800; RETRY_S = 600; CYCLE_GAP_S = 6 * 3600
+TS_S = 600; TS_RETRY_S = 1800; WLAN_S = 300; GRACE_S = 120; STATUS_EVERY = 120
+ALL_REENUM_S = int(os.environ.get("NETWATCH_ALL_REENUM_S", 180)); ALL_CYCLE_S = int(os.environ.get("NETWATCH_ALL_CYCLE_S", 900))
+NET_OK_S = 600; REENUM = "/sys/bus/usb/devices/1-0:1.0/usb1-port1/disable"
+STAMP = "/srv/claude/net/last-power-cycle"; DISABLE = "/srv/claude/netwatch.disable"
+boot = open("/proc/sys/kernel/random/boot_id").read()[:8]
+d = "/srv/claude/net" if os.path.ismount("/srv") else "/run/x1q"
+os.makedirs(d, exist_ok=True)
+LOG = open(f"{d}/netwatch-{boot}.log", "a", buffering=1)
+
+def up(): return float(open("/proc/uptime").read().split()[0])
+def log(m): LOG.write(f"{up():.0f} {m}\n")
+def run(*a, t=20):
+    try: return subprocess.run(a, capture_output=True, text=True, timeout=t)
+    except Exception as e: return subprocess.CompletedProcess(a, 99, "", str(e))
+
+def iface():
+    l = sorted(glob.glob("/sys/class/net/enx*"))
+    return os.path.basename(l[0]) if l else None
+
+def dns_alive(gw, dev):
+    # any DNS reply from the router (even an error) means it is reachable
+    q = struct.pack(">HHHHHH", 0x5831, 0x0100, 1, 0, 0, 0) + b"\x00" + struct.pack(">HH", 2, 1)   # NS of "."
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as so:
+            so.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, dev.encode())   # this link, not the best route
+            so.settimeout(2); so.sendto(q, (gw, 53)); r = so.recv(512)
+            return len(r) >= 12 and r[:2] == b"\x58\x31"
+    except OSError: return False
+
+def lan_state(ifn):
+    if not ifn: return False, "no enx interface"
+    a = run("ip", "-4", "-o", "addr", "show", "dev", ifn).stdout
+    addrs = [x for x in re.findall(r"inet (\S+)/", a)]
+    if not addrs: return False, "no DHCP address"
+    m = re.search(r"default via (\S+)", run("ip", "-4", "route", "show", "default", "dev", ifn).stdout)
+    if not m: return False, f"{addrs[0]} no default route"
+    gw = m.group(1)
+    for _ in range(3):
+        if dns_alive(gw, ifn): return True, f"{addrs[0]} gw {gw} ok"
+    return False, f"{addrs[0]} gw {gw} no answer"
+
+def ts_state():
+    r = run("tailscale", "status", "--json", t=15)
+    try: return json.loads(r.stdout).get("BackendState", "?")
+    except ValueError: return "unreadable"
+
+def usb_dev_of(ifn):
+    p = os.path.realpath(f"/sys/class/net/{ifn}/device")        # .../1-1.4/1-1.4:1.0
+    return os.path.dirname(p) if os.path.exists(p) else None
+
+def act(name, *cmd):
+    if os.path.exists(DISABLE): log(f"ACTION {name} skipped (disabled by file)"); return
+    r = run(*cmd, t=60); log(f"ACTION {name} rc={r.returncode} {(r.stderr or r.stdout).strip()[:150]}")
+
+def carrier(ifn):
+    try: return open(f"/sys/class/net/{ifn}/carrier").read().strip() == "1"
+    except OSError: return False
+
+def wlan_state():
+    return lan_state("wlan0") if os.path.exists("/sys/class/net/wlan0") else (False, "no wlan0")
+
+blocked_logged = 0.0
+def power_cycle(what):
+    global blocked_logged
+    t = time.time()
+    try: last = float(open(STAMP).read().strip())
+    except (OSError, ValueError): last = 0.0
+    if os.path.exists(DISABLE) or t - last < CYCLE_GAP_S:
+        if t - blocked_logged > 1800: log(f"POWER_CYCLE skipped (disabled or last {t - last:.0f}s ago), {what}"); blocked_logged = t
+    elif run("systemctl", "reboot", "--check-inhibitors=yes", "--dry-run").returncode != 0:
+        if t - blocked_logged > 1800: log(f"POWER_CYCLE blocked by an inhibitor, {what}"); blocked_logged = t
+    else:
+        with open(STAMP, "w") as f: f.write(f"{t:.0f}\n")
+        log(f"POWER_CYCLE: {what} -> systemctl reboot (power off + RTC wake)")
+        run("logger", "-t", "x1q-netwatch", f"power cycle: {what}"); os.sync()
+        run("systemctl", "reboot", "--check-inhibitors=yes"); time.sleep(120)
+
+def usb2_reenumerate():
+    if os.path.exists(DISABLE): log("ACTION usb 2 root port off/on skipped (disabled by file)"); return
+    try:
+        with open(REENUM, "w") as f: f.write("1")
+        time.sleep(2)
+    except OSError as e: log(f"ACTION usb 2 root port off/on failed: {e}")
+    finally:
+        try:
+            with open(REENUM, "w") as f: f.write("0")
+        except OSError: pass
+    time.sleep(10)
+    devs = sorted(x for x in os.listdir("/sys/bus/usb/devices") if re.match(r"^\d+-[\d.]+$", x))
+    log(f"ACTION usb 2 root port off/on done: usb devices {devs}")
+
+log(f"# start iv={IV} step1={STEP1_S} step2={STEP2_S} cycle={CYCLE_S} gap={CYCLE_GAP_S} ts={TS_S} all_reenum={ALL_REENUM_S} all_cycle={ALL_CYCLE_S}")
+wbad_since = None; lastw = -1e9   # -1e9: the first action must not wait for uptime >= RETRY_S (journal #110)
+bad_since = None; last1 = last2 = -1e9; ts_bad_since = None; last_ts = -1e9; n = 0; prev = None
+all_since = None; last_all = -1e9; net_ok_since = None   # -1e9: the first step must not wait for uptime >= RETRY_S
+while True:
+    now = up(); ifn = iface(); ok, why = lan_state(ifn); wok, wwhy = wlan_state()
+    ts = ts_state() if ok or wok else "-"
+    key = (ok, wok, ts)
+    if key != prev or n % STATUS_EVERY == 0:
+        log(f"STATUS lan={'ok' if ok else 'BAD'} ({why}) if={ifn} wlan={'ok' if wok else '-'} ({wwhy}) tailscale={ts}")
+    prev = key; n += 1
+    if now < GRACE_S: time.sleep(IV); continue
+    if not ok and ifn:                      # no interface at all: x1q-usbc-power's job
+        if bad_since is None: bad_since = now
+        bad = now - bad_since
+        if wok and not carrier(ifn):
+            pass                            # cable unplugged, running on Wi-Fi: nothing to repair
+        elif bad >= STEP1_S and now - last1 >= RETRY_S:
+            last1 = now; act("networkctl reconfigure", "networkctl", "reconfigure", ifn)
+        elif bad >= STEP2_S and now - last2 >= RETRY_S:
+            last2 = now; dev = usb_dev_of(ifn)
+            if dev:
+                act("usb re-attach " + os.path.basename(dev), "sh", "-c", f"echo 0 > {dev}/authorized; sleep 3; echo 1 > {dev}/authorized")
+        if bad >= CYCLE_S and wok:
+            if time.time() - blocked_logged > 1800: log(f"POWER_CYCLE skipped (Wi-Fi works), LAN bad {bad:.0f}s"); blocked_logged = time.time()
+        elif bad >= CYCLE_S:
+            power_cycle(f"LAN bad for {bad:.0f}s ({why})")
+    else:
+        if bad_since is not None: log(f"LAN recovered after {now - bad_since:.0f}s")
+        bad_since = None
+    if not ok and os.path.exists("/sys/class/net/wlan0") and not wok:
+        if wbad_since is None: wbad_since = now
+        if now - wbad_since >= WLAN_S and now - lastw >= RETRY_S:
+            lastw = now; act("restart wpa_supplicant@wlan0", "systemctl", "restart", "wpa_supplicant@wlan0")
+    else:
+        if wbad_since is not None and wok: log(f"Wi-Fi recovered after {now - wbad_since:.0f}s")
+        wbad_since = None
+    if not ok and not wok and not ifn:      # no network at all and no wired adapter to repair
+        if all_since is None: all_since = now; log("NO NETWORK (no enx, Wi-Fi not OK)")
+        a = now - all_since
+        if a >= ALL_CYCLE_S:
+            power_cycle(f"no network for {a:.0f}s (no enx, wlan: {wwhy})")
+        elif a >= ALL_REENUM_S and now - last_all >= RETRY_S:
+            last_all = now; usb2_reenumerate()
+    else:
+        if all_since is not None: log(f"network back after {now - all_since:.0f}s")
+        all_since = None
+    if ok or wok:
+        if net_ok_since is None: net_ok_since = now
+        if now - net_ok_since >= NET_OK_S and os.path.exists(STAMP):
+            try: os.remove(STAMP); log(f"network has worked for {NET_OK_S}s: power-cycle limit reset")
+            except OSError: pass
+    else: net_ok_since = None
+    if (ok or wok) and ts != "Running":
+        if ts_bad_since is None: ts_bad_since = now
+        if now - ts_bad_since >= TS_S and now - last_ts >= TS_RETRY_S:
+            last_ts = now; act("restart tailscaled", "systemctl", "restart", "tailscaled")
+    else:
+        if ts_bad_since is not None and (ok or wok): log(f"tailscale Running again after {now - ts_bad_since:.0f}s")
+        ts_bad_since = None
+    time.sleep(IV)

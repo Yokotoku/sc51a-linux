@@ -1,0 +1,6 @@
+[Unit]
+Description=SC-51A: blank the OLED (burn-in protection)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/x1q-screen off

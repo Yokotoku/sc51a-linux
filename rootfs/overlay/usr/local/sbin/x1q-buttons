@@ -1,0 +1,157 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: MIT
+# SC-51A button -> status screen (Claude, 2026-11-26, user request).
+# A short press of the power key or a volume key shows a status page on the OLED for SHOW_S seconds,
+# then blanks it again (x1q-screen off). Each press restarts the timer.
+# The power key LONG press still powers off (logind HandlePowerKeyLongPress, 5 s); this daemon only reads keys.
+# While the power key is held, a countdown to the 5 s power-off is shown (user request 2026-11-27);
+# when the service is stopped at shutdown, a SHUTTING DOWN / REBOOTING / POWERING OFF page is drawn.
+# While x1q-offline-test.service is active it owns the screen and the volume keys: presses are ignored here.
+# The page is drawn straight into the framebuffer at 4x size (/usr/local/lib/x1q/fbtext.py, user request:
+# the console font was too small). fbcon stays unbound. ASCII only (no Japanese font).
+import glob, os, select, signal, socket, struct, subprocess, sys, time
+sys.path.insert(0, "/usr/local/lib/x1q")
+import fbtext
+
+SHOW_S = 60
+VT = "/sys/class/vtconsole/vtcon1/bind"
+INPUTS = {"pm8941_pwrkey", "pm8941_resin", "gpio-keys"}
+
+def sh(*a):
+    try: return subprocess.run(a, capture_output=True, text=True, timeout=5).stdout.strip()
+    except Exception: return ""
+
+def rd(p, d="?"):
+    try: return open(p).read().strip()
+    except OSError: return d
+
+def bat():
+    for l in glob.glob("/sys/bus/iio/devices/iio:device*/in_temp*_label"):
+        if rd(l) == "batt_wpc_therm": return int(rd(l[:-6] + "_input", "0")) / 1000
+    return float("nan")
+
+def soc():
+    m = 0
+    for z in glob.glob("/sys/class/thermal/thermal_zone*/temp"):
+        try: m = max(m, int(rd(z, "0")))
+        except ValueError: pass
+    return m / 1000
+
+def guard_level():
+    try:
+        g = sorted(glob.glob("/srv/claude/thermal/guard-*.log"), key=os.path.getmtime)[-1]
+        for l in reversed(open(g).readlines()):
+            if "level=" in l: return l.split("level=")[1].split()[0]
+    except (IndexError, OSError): pass
+    return "?"
+
+def page(left):
+    up = float(rd("/proc/uptime", "0").split()[0])
+    addrs = sh("ip", "-4", "-br", "addr").splitlines()
+    svc = ["x1q-charge", "x1q-thermal-guard", "x1q-usbc-power", "nftables", "tailscaled", "smbd", "ssh"]
+    act = sh("systemctl", "is-active", *svc).split()
+    failed = sh("systemctl", "--failed", "--no-legend", "--plain").splitlines()
+    lines = [f"{socket.gethostname()}   {time.strftime('%Y-%m-%d %H:%M:%S %Z')}",
+             f"up {int(up // 86400)}d {int(up % 86400 // 3600)}h {int(up % 3600 // 60)}m   load {rd('/proc/loadavg').split()[0]}",
+             ""]
+    nets = []
+    for a in addrs:
+        f = a.split()
+        if not f or f[0] == "lo": continue
+        nets.append(f"{f[0][:12]} {f[1] if len(f) > 1 else ''}")
+        nets += ["  " + x for x in f[2:]]
+    lines += nets or ["net: (none)"]
+    lines += ["", f"battery {bat():.1f} C", f"SoC max {soc():.0f} C   guard level {guard_level()}",
+              f"gpu max {int(rd('/sys/class/devfreq/3d00000.gpu/max_freq', '0')) // 1000000} MHz",
+              "usb-c: " + rd("/run/x1q-usbc.state", "?"),
+              ""]
+    lines += [f"{s:17s} {a}" for s, a in zip(svc, act + ["?"] * len(svc))]
+    lines += ["", f"failed units: {len(failed)}"] + ["  " + f.split()[0] for f in failed[:5]]
+    lines += ["", f"screen off in {left} s", "long-press power = OFF"]
+    return lines
+
+def screen_on():
+    screen_off()          # unbind fbcon so the console does not draw over the page
+
+def screen_off():
+    subprocess.run(["/usr/local/sbin/x1q-screen", "off"], check=False)
+
+def owner_busy():
+    return sh("systemctl", "is-active", "x1q-offline-test") == "active"
+
+def open_inputs():
+    fds = []
+    for ev in glob.glob("/sys/class/input/event*/device/name"):
+        if rd(ev) in INPUTS:
+            try: fds.append(os.open("/dev/input/" + ev.split("/")[4], os.O_RDONLY | os.O_NONBLOCK))
+            except OSError: pass
+    return fds
+
+KEY_POWER = 116
+LONG_PRESS_S = 5.0      # systemd 257 logind: HandlePowerKeyLongPress after 5 s
+
+def shutdown_page(signum, frame):
+    """systemd stops this service during shutdown: say so on the screen (the frame stays until power is cut)."""
+    jobs = sh("systemctl", "list-jobs", "--no-legend", "--plain")
+    what = "REBOOTING" if "reboot.target" in jobs else ("POWERING OFF" if "poweroff.target" in jobs else "SHUTTING DOWN")
+    try: fbtext.show(["", what + "...", "", "Linux is shutting down.", "Wait until the screen", "goes dark / reboots."])
+    except OSError: pass
+    sys.exit(0)
+
+def power_page(held):
+    left = max(0.0, LONG_PRESS_S - held)
+    if left > 0:
+        return ["", "POWER KEY", "", f"held {held:4.1f} s", "", f"power OFF in {left:3.1f} s", "",
+                "release now = cancel", "(shows the status page)"]
+    return ["", "POWERING OFF...", "", f"held {held:4.1f} s", "", "release the key.", "Wait until the screen", "goes dark."]
+
+def main():
+    signal.signal(signal.SIGTERM, shutdown_page)
+    fds = open_inputs()
+    until = 0.0; pdown = None; off_shown = False
+    while True:
+        if pdown is not None: timeout = 0.25
+        elif until: timeout = 5
+        else: timeout = None
+        r, _, _ = select.select(fds, [], [], timeout)
+        pressed = False; released_power = False
+        for fd in r:
+            try: data = os.read(fd, 4096)
+            except BlockingIOError: continue
+            for i in range(0, len(data) - 23, 24):
+                _, _, typ, code, val = struct.unpack("qqHHi", data[i:i + 24])
+                if typ != 1: continue
+                if code == KEY_POWER and val == 1 and pdown is None:
+                    pdown = time.time(); off_shown = False
+                elif code == KEY_POWER and val == 0 and pdown is not None:
+                    released_power = time.time() - pdown < LONG_PRESS_S
+                    pdown = None
+                    if released_power: pressed = True
+                elif code != KEY_POWER and val == 1:
+                    pressed = True
+        now = time.time()
+        if owner_busy():
+            pdown = None; until = 0.0
+            continue
+        if pdown is not None:
+            held = now - pdown
+            if not off_shown:
+                if not until: screen_on()
+                try: fbtext.show(power_page(held))
+                except OSError: pass
+                if held >= LONG_PRESS_S: off_shown = True
+            continue
+        if off_shown:
+            continue            # key released after the long press: logind is powering off
+        if pressed:
+            if not until: screen_on()
+            until = now + SHOW_S
+        if until:
+            if now >= until:
+                until = 0.0
+                screen_off()
+            else:
+                try: fbtext.show(page(int(until - now)))
+                except OSError: pass
+
+main()

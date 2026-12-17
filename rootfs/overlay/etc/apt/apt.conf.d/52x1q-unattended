@@ -1,0 +1,6 @@
+// SC-51A (Claude, 2026-11-22): also auto-update Tailscale (security of the remote entry point).
+// Debian's own security/point-release origins come from 50unattended-upgrades. No automatic reboot.
+Unattended-Upgrade::Origins-Pattern {
+        "origin=Tailscale,codename=${distro_codename},label=Tailscale";
+};
+Unattended-Upgrade::Automatic-Reboot "false";

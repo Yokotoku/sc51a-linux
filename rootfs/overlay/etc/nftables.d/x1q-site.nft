@@ -1,0 +1,5 @@
+# EDIT ME for your network, then `x1q-fw apply`. Addresses below are documentation examples (RFC 5737).
+# LAN_GW   = your router (the only LAN host this server may talk to: DNS, DHCP)
+# ADMIN_V4 = hosts/networks that may reach SSH and Samba on this server
+define LAN_GW = { 192.0.2.1 }
+define ADMIN_V4 = { 192.0.2.0/24 }

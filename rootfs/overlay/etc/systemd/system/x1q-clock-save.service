@@ -1,0 +1,6 @@
+[Unit]
+Description=SC-51A: save the RTC offset while NTP-synchronized
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/x1q-clock save-if-synced

@@ -1,0 +1,42 @@
+From 70cfd883cc5027a3f0a6ab245227fe0f356a659d Mon Sep 17 00:00:00 2001
+From: Yokotoku <Yokotoku@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 22:59:17 +0900
+Subject: [PATCH] x1q: limit usb_1 to SuperSpeed (5 Gbps) and map dwc3 like the
+ stock DT (c30)
+
+The QMP combo PHY is 5 Gbps only, but DWC_usb31 defaults to SuperSpeedPlus: a
+GL3590 (USB 3.2 Gen2) hub linked at 10000M and r8152 got endless -71.
+maximum-speed = super-speed makes dwc3 write LLUCTL (0xd024), outside the
+0xcd00 mapping of sm8250.dtsi (c29 oopsed in dwc3_core_init), so use the stock
+Samsung size 0xd93c.
+---
+ arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts | 13 ++++++++++++-
+ 1 file changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts b/arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts
+index c60d4ed4e..f03a8d226 100644
+--- a/arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts
+@@ -246,7 +246,18 @@ &usb_1 {
+ };
+ 
+ &usb_1_dwc3 {
+-	/delete-property/ maximum-speed;
++	/*
++	 * c29: the controller is DWC_usb31 (SuperSpeedPlus capable), but the QMP combo PHY is
++	 * 5 Gbps only. With no limit a USB 3.2 Gen2 hub (GL3590) linked at 10000M and the whole
++	 * USB bus died ~1 min after boot. Limit to SuperSpeed (5 Gbps).
++	 */
++	maximum-speed = "super-speed";
++	/*
++	 * c30: with maximum-speed < SSP, dwc3 on DWC_usb31 writes LLUCTL (0xd024) to force Gen1.
++	 * sm8250.dtsi maps only 0xcd00 -> paging fault in dwc3_core_init (c29 did not boot).
++	 * Use the register size of the stock Samsung DT (dwc3@a600000 reg = <0xa600000 0xd93c>).
++	 */
++	reg = <0 0x0a600000 0 0xd93c>;
+ 	phys = <&usb_1_hsphy>, <&usb_1_qmpphy QMP_USB43DP_USB3_PHY>;
+ 	phy-names = "usb2-phy", "usb3-phy";
+ };
+-- 
+2.53.0
+

@@ -1,0 +1,36 @@
+From 585f46f317225599468c9c7d60d20e9a690610f2 Mon Sep 17 00:00:00 2001
+From: Yokotoku <Yokotoku@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 15:33:23 +0900
+Subject: [PATCH] x1q: dts: reserve the protected 4 MB gap at 0x85e00000
+ (writes there hang the CPU) (c37)
+
+---
+ arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts b/arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts
+index b57abe5ef..ff4e42c6f 100644
+--- a/arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts
+@@ -40,6 +40,18 @@ samsung_rkp_mem: rkp@b0200000 {
+ 			reg = <0x0 0xb0200000 0x0 0x200000>;
+ 			no-map;
+ 		};
++
++		/*
++		 * c37 (journal #76): the 4 MB between the TZ apps region (0x80b00000 + 0x5300000) and
++		 * pil_camera (0x86200000). The UEFI memory map gives it to Linux as RAM, but a CPU write
++		 * there stops the CPU (not even a pseudo-NMI answers; hardware watchdog reset). Linux hands
++		 * these pages out last, so it hung only when memory was almost exhausted (cache reclaim).
++		 * Verified: writing one page at 0x85e00000 with a test module hung the phone.
++		 */
++		x1q_protected_gap_mem: memory@85e00000 {
++			reg = <0x0 0x85e00000 0x0 0x400000>;
++			no-map;
++		};
+ 	};
+ };
+ 
+-- 
+2.53.0
+

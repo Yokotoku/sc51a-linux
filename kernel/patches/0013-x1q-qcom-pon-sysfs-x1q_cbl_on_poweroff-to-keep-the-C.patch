@@ -1,0 +1,78 @@
+From fdcc30afb841deab6b8c1d3ba6fe63499bd54c63 Mon Sep 17 00:00:00 2001
+From: Yokotoku <Yokotoku@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 10:55:04 +0900
+Subject: [PATCH] x1q: qcom-pon: sysfs x1q_cbl_on_poweroff to keep the CBLPWR
+ trigger at power-off (power on when USB power returns) (c33)
+
+---
+ drivers/power/reset/qcom-pon.c | 40 +++++++++++++++++++++++++++++++++-
+ 1 file changed, 39 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/power/reset/qcom-pon.c b/drivers/power/reset/qcom-pon.c
+index a2132fa51..7b9e3326f 100644
+--- a/drivers/power/reset/qcom-pon.c
++++ b/drivers/power/reset/qcom-pon.c
+@@ -166,6 +166,36 @@ static DEVICE_ATTR_WO(x1q_pshold);
+ #define X1Q_POFF_REASON1	0xc5
+ #define X1Q_OFF_REASON		0xc7
+ 
++/*
++ * x1q_cbl_on_poweroff (RW, c33, 2026-11-29): "1" = keep the CBLPWR_N trigger
++ * at the next power-off, so the phone powers on again when USB-C power comes
++ * back (power outage -> low battery shutdown -> power restored). Userspace
++ * (x1q-lowbat) sets it only when no USB-C power is present at that moment;
++ * with power present the PMIC would power straight back on. Default "0":
++ * every other power-off keeps the phone off until the power key (as before).
++ */
++static bool x1q_keep_cbl;
++
++static ssize_t x1q_cbl_on_poweroff_show(struct device *dev, struct device_attribute *attr,
++					char *buf)
++{
++	return sysfs_emit(buf, "%d\n", x1q_keep_cbl);
++}
++
++static ssize_t x1q_cbl_on_poweroff_store(struct device *dev, struct device_attribute *attr,
++					 const char *buf, size_t count)
++{
++	bool v;
++	int ret = kstrtobool(buf, &v);
++
++	if (ret)
++		return ret;
++	x1q_keep_cbl = v;
++	dev_info(dev, "x1q: CBLPWR at power-off: %s\n", v ? "KEEP (power on when USB power returns)" : "disable");
++	return count;
++}
++static DEVICE_ATTR_RW(x1q_cbl_on_poweroff);
++
+ static int x1q_pon_poweroff_notify(struct notifier_block *nb, unsigned long code,
+ 				   void *unused)
+ {
+@@ -197,6 +227,13 @@ static int x1q_pon_poweroff_notify(struct notifier_block *nb, unsigned long code
+ 		dev_emerg(pon->dev, "x1q poweroff: key wait %u ms rt_sts=%02x\n", waited, sts);
+ 	}
+ 
++	if (x1q_keep_cbl) {
++		regmap_read(pon->regmap, pon->baseaddr + X1Q_PON_TRIGGER_EN, &val);
++		dev_emerg(pon->dev, "x1q poweroff: CBLPWR trigger KEPT (power on when USB power returns) trigger_en=%02x\n",
++			  val);
++		return NOTIFY_DONE;
++	}
++
+ 	ret = regmap_update_bits(pon->regmap, pon->baseaddr + X1Q_PON_TRIGGER_EN,
+ 				 X1Q_PON_CBLPWR, 0);
+ 	regmap_read(pon->regmap, pon->baseaddr + X1Q_PON_TRIGGER_EN, &val);
+@@ -274,7 +311,8 @@ static int qcom_pon_probe(struct platform_device *pdev)
+ 	/* x1q: only for the primary PMIC (SID 0) PON. */
+ 	if (to_spmi_device(pdev->dev.parent)->usid == 0) {
+ 		if (device_create_file(&pdev->dev, &dev_attr_x1q_probe) ||
+-		    device_create_file(&pdev->dev, &dev_attr_x1q_pshold))
++		    device_create_file(&pdev->dev, &dev_attr_x1q_pshold) ||
++		    device_create_file(&pdev->dev, &dev_attr_x1q_cbl_on_poweroff))
+ 			dev_warn(&pdev->dev, "x1q diag attrs failed\n");
+ 		x1q_pon_boot_policy(pon);
+ 	}
+-- 
+2.53.0
+

@@ -1,0 +1,11 @@
+[Unit]
+Description=SC-51A boot guard: roll back an unconfirmed trial recovery/boot image
+After=local-fs.target srv.mount
+RequiresMountsFor=/srv
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/x1q-boot-guard run
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,9 @@
+[Unit]
+Description=SC-51A: periodically save the RTC offset while NTP-synchronized
+
+[Timer]
+OnBootSec=15min
+OnUnitActiveSec=6h
+
+[Install]
+WantedBy=timers.target

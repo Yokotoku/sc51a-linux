@@ -1,0 +1,475 @@
+diff --git a/ArmPkg/Library/ArmGenericTimerPhyCounterLib/ArmGenericTimerPhyCounterLib.c b/ArmPkg/Library/ArmGenericTimerPhyCounterLib/ArmGenericTimerPhyCounterLib.c
+index fbbecdc528..9378c27017 100644
+--- a/ArmPkg/Library/ArmGenericTimerPhyCounterLib/ArmGenericTimerPhyCounterLib.c
++++ b/ArmPkg/Library/ArmGenericTimerPhyCounterLib/ArmGenericTimerPhyCounterLib.c
+@@ -59,7 +59,14 @@ ArmGenericTimerGetTimerFreq (
+   VOID
+   )
+ {
+-  return ArmReadCntFrq ();
++  UINTN Freq;
++
++  Freq = ArmReadCntFrq ();
++  if (!Freq) {
++    Freq = FixedPcdGet64 (PcdTimerFreqOverwrite);
++  }
++
++  return Freq;
+ }
+ 
+ UINTN
+diff --git a/ArmPkg/Library/ArmGenericTimerPhyCounterLib/ArmGenericTimerPhyCounterLib.inf b/ArmPkg/Library/ArmGenericTimerPhyCounterLib/ArmGenericTimerPhyCounterLib.inf
+index c37f2729b1..0462650680 100644
+--- a/ArmPkg/Library/ArmGenericTimerPhyCounterLib/ArmGenericTimerPhyCounterLib.inf
++++ b/ArmPkg/Library/ArmGenericTimerPhyCounterLib/ArmGenericTimerPhyCounterLib.inf
+@@ -22,7 +22,12 @@
+ [Packages]
+   MdePkg/MdePkg.dec
+   ArmPkg/ArmPkg.dec
++  SiliciumPkg/SiliciumPkg.dec
+ 
+ [LibraryClasses]
+   ArmLib
+   BaseLib
++  PcdLib
++
++[FixedPcd]
++  gSiliciumPkgTokenSpaceGuid.PcdTimerFreqOverwrite
+diff --git a/ArmPkg/Library/ArmGenericTimerVirtCounterLib/ArmGenericTimerVirtCounterLib.c b/ArmPkg/Library/ArmGenericTimerVirtCounterLib/ArmGenericTimerVirtCounterLib.c
+index 893125a111..4b1018b8dc 100644
+--- a/ArmPkg/Library/ArmGenericTimerVirtCounterLib/ArmGenericTimerVirtCounterLib.c
++++ b/ArmPkg/Library/ArmGenericTimerVirtCounterLib/ArmGenericTimerVirtCounterLib.c
+@@ -59,7 +59,14 @@ ArmGenericTimerGetTimerFreq (
+   VOID
+   )
+ {
+-  return ArmReadCntFrq ();
++  UINTN Freq;
++
++  Freq = ArmReadCntFrq ();
++  if (!Freq) {
++    Freq = FixedPcdGet64 (PcdTimerFreqOverwrite);
++  }
++
++  return Freq;
+ }
+ 
+ UINTN
+diff --git a/ArmPkg/Library/ArmGenericTimerVirtCounterLib/ArmGenericTimerVirtCounterLib.inf b/ArmPkg/Library/ArmGenericTimerVirtCounterLib/ArmGenericTimerVirtCounterLib.inf
+index 89fcb71c5f..5c29ece5a6 100644
+--- a/ArmPkg/Library/ArmGenericTimerVirtCounterLib/ArmGenericTimerVirtCounterLib.inf
++++ b/ArmPkg/Library/ArmGenericTimerVirtCounterLib/ArmGenericTimerVirtCounterLib.inf
+@@ -22,7 +22,12 @@
+ [Packages]
+   MdePkg/MdePkg.dec
+   ArmPkg/ArmPkg.dec
++  SiliciumPkg/SiliciumPkg.dec
+ 
+ [LibraryClasses]
+   ArmLib
+   BaseLib
++  PcdLib
++
++[FixedPcd]
++  gSiliciumPkgTokenSpaceGuid.PcdTimerFreqOverwrite
+diff --git a/EmbeddedPkg/Drivers/DtPlatformDxe/DtPlatformDxe.c b/EmbeddedPkg/Drivers/DtPlatformDxe/DtPlatformDxe.c
+index b94cd4da25..489db76f1e 100644
+--- a/EmbeddedPkg/Drivers/DtPlatformDxe/DtPlatformDxe.c
++++ b/EmbeddedPkg/Drivers/DtPlatformDxe/DtPlatformDxe.c
+@@ -116,8 +116,9 @@ DtPlatformDxeEntryPoint (
+   VOID                   *Dtb;
+   UINTN                  DtbSize;
+ 
+-  Dtb    = NULL;
+-  Status = DtPlatformLoadDtb (&Dtb, &DtbSize);
++  Dtb     = NULL;
++  DtbSize = 0;
++  Status  = DtPlatformLoadDtb (&Dtb, &DtbSize);
+   if (EFI_ERROR (Status)) {
+     DEBUG ((
+       DEBUG_WARN,
+@@ -166,6 +167,23 @@ DtPlatformDxeEntryPoint (
+     Status = EFI_INVALID_PARAMETER; // trigger setvar below
+   }
+ 
++  //
++  // x1q: always boot Linux with the embedded Device Tree when one is present.
++  // The DtAcpiPref variable may still say ACPI, which would hide the FDT table
++  // from the EFI stub and make Linux fall back to the stock appended DTB.
++  //
++  if ((Dtb != NULL) && PcdGetBool (PcdDefaultDtPref)) {
++    DtAcpiPref.Pref = DT_ACPI_SELECT_DT;
++  }
++
++  DEBUG ((
++    DEBUG_ERROR,
++    "X1Q-DTB: Dtb=%p Size=%u Pref=%u\n",
++    Dtb,
++    (UINT32)DtbSize,
++    DtAcpiPref.Pref
++    ));
++
+   //
+   // Write the newly selected default value back to the variable store.
+   //
+diff --git a/MdeModulePkg/Application/BootManagerMenuApp/BootManagerMenu.c b/MdeModulePkg/Application/BootManagerMenuApp/BootManagerMenu.c
+index 5bba6ea816..8ad07ceb59 100644
+--- a/MdeModulePkg/Application/BootManagerMenuApp/BootManagerMenu.c
++++ b/MdeModulePkg/Application/BootManagerMenuApp/BootManagerMenu.c
+@@ -6,6 +6,8 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
+ 
+ **/
+ 
++#include <Library/UefiRuntimeServicesTableLib.h>
++
+ #include "BootManagerMenu.h"
+ 
+ EFI_HII_HANDLE  gStringPackHandle;
+@@ -344,9 +346,9 @@ IgnoreBootOption (
+   }
+ 
+   //
+-  // Ignore the hidden/inactive boot option.
++  // Ignore "UEFI Misc Device" boot options.
+   //
+-  if (((BootOption->Attributes & LOAD_OPTION_HIDDEN) != 0) || ((BootOption->Attributes & LOAD_OPTION_ACTIVE) == 0)) {
++  if (BootOption->Description != NULL && StrnCmp (BootOption->Description, L"UEFI Misc Device", 16) == 0) {
+     return TRUE;
+   }
+ 
+@@ -379,7 +381,7 @@ InitializeBootMenuData (
+   }
+ 
+   BootMenuData->TitleToken[0] = STRING_TOKEN (STR_BOOT_POPUP_MENU_TITLE_STRING);
+-  BootMenuData->PtrTokens     = AllocateZeroPool (BootOptionCount * sizeof (EFI_STRING_ID));
++  BootMenuData->PtrTokens     = AllocateZeroPool ((BootOptionCount + 2) * sizeof (EFI_STRING_ID));
+   ASSERT (BootMenuData->PtrTokens != NULL);
+ 
+   //
+@@ -399,10 +401,19 @@ InitializeBootMenuData (
+                                             );
+   }
+ 
++  //
++  // Add Power Off Option
++  //
++  BootMenuData->PtrTokens[StrIndex++] = HiiSetString (gStringPackHandle, 0, L"Power Off", NULL);
++
++  //
++  // Add Exit Option
++  //
++  BootMenuData->PtrTokens[StrIndex++] = HiiSetString (gStringPackHandle, 0, L"Exit", NULL);
++
+   BootMenuData->ItemCount    = StrIndex;
+   BootMenuData->HelpToken[0] = STRING_TOKEN (STR_BOOT_POPUP_MENU_HELP1_STRING);
+   BootMenuData->HelpToken[1] = STRING_TOKEN (STR_BOOT_POPUP_MENU_HELP2_STRING);
+-  BootMenuData->HelpToken[2] = STRING_TOKEN (STR_BOOT_POPUP_MENU_HELP3_STRING);
+   InitializeBootMenuScreen (BootMenuData);
+   BootMenuData->SelectItem = 0;
+   return EFI_SUCCESS;
+@@ -468,7 +479,7 @@ BootMenuSelectItem (
+       BootMenuData->ScrollBarControl.LastItem  = WantSelectItem;
+     }
+ 
+-    gST->ConOut->SetAttribute (gST->ConOut, EFI_WHITE | EFI_BACKGROUND_BLUE);
++    gST->ConOut->SetAttribute (gST->ConOut, EFI_WHITE | EFI_BACKGROUND_BLACK);
+     FirstItem   = BootMenuData->ScrollBarControl.FirstItem;
+     LastItem    = BootMenuData->ScrollBarControl.LastItem;
+     TopShadeNum = 0;
+@@ -539,7 +550,7 @@ BootMenuSelectItem (
+   //
+   FirstItem = BootMenuData->ScrollBarControl.FirstItem;
+   if ((WantSelectItem != BootMenuData->SelectItem) && !RePaintItems) {
+-    gST->ConOut->SetAttribute (gST->ConOut, EFI_WHITE | EFI_BACKGROUND_BLUE);
++    gST->ConOut->SetAttribute (gST->ConOut, EFI_WHITE | EFI_BACKGROUND_BLACK);
+     String   = HiiGetString (gStringPackHandle, BootMenuData->PtrTokens[BootMenuData->SelectItem], NULL);
+     PrintCol = StartCol  + 1;
+     PrintRow = StartRow + 3 + BootMenuData->SelectItem - FirstItem;
+@@ -550,7 +561,7 @@ BootMenuSelectItem (
+   //
+   // Print want to select item
+   //
+-  gST->ConOut->SetAttribute (gST->ConOut, EFI_WHITE | EFI_BACKGROUND_BLACK);
++  gST->ConOut->SetAttribute (gST->ConOut, EFI_BLACK | EFI_BACKGROUND_LIGHTGRAY);
+   String   = HiiGetString (gStringPackHandle, BootMenuData->PtrTokens[WantSelectItem], NULL);
+   PrintCol = StartCol  + 1;
+   PrintRow = StartRow + TITLE_TOKEN_COUNT + 2 + WantSelectItem - FirstItem;
+@@ -589,7 +600,7 @@ DrawBootPopupMenu (
+   gST->ConOut->ClearScreen (gST->ConOut);
+ 
+   SavedAttribute = gST->ConOut->Mode->Attribute;
+-  gST->ConOut->SetAttribute (gST->ConOut, EFI_WHITE | EFI_BACKGROUND_BLUE);
++  gST->ConOut->SetAttribute (gST->ConOut, EFI_WHITE | EFI_BACKGROUND_BLACK);
+   Width              = BootMenuData->MenuScreen.Width;
+   StartCol           = BootMenuData->MenuScreen.StartCol;
+   StartRow           = BootMenuData->MenuScreen.StartRow;
+@@ -754,6 +765,16 @@ BootFromSelectOption (
+       break;
+     }
+   }
++
++  // Power Off
++  if (SelectItem == ItemNum) {
++    gRT->ResetSystem (EfiResetShutdown, EFI_SUCCESS, 0, NULL);
++  }
++
++  // Exit
++  if (SelectItem == ItemNum + 1) {
++    gBS->Exit (gImageHandle, EFI_SUCCESS, 0, NULL);
++  }
+ }
+ 
+ /**
+diff --git a/MdeModulePkg/Application/BootManagerMenuApp/BootManagerMenu.h b/MdeModulePkg/Application/BootManagerMenuApp/BootManagerMenu.h
+index 697a44aeae..8b45ad193d 100644
+--- a/MdeModulePkg/Application/BootManagerMenuApp/BootManagerMenu.h
++++ b/MdeModulePkg/Application/BootManagerMenuApp/BootManagerMenu.h
+@@ -22,7 +22,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
+ #include <Protocol/BootLogo.h>
+ 
+ #define TITLE_TOKEN_COUNT  1
+-#define HELP_TOKEN_COUNT   3
++#define HELP_TOKEN_COUNT   2
+ 
+ typedef struct _BOOT_MENU_SCREEN {
+   UINTN    StartCol;
+diff --git a/MdeModulePkg/Bus/Usb/UsbBusDxe/UsbBus.h b/MdeModulePkg/Bus/Usb/UsbBusDxe/UsbBus.h
+index d775ca1042..e229b1624a 100644
+--- a/MdeModulePkg/Bus/Usb/UsbBusDxe/UsbBus.h
++++ b/MdeModulePkg/Bus/Usb/UsbBusDxe/UsbBus.h
+@@ -133,10 +133,10 @@ typedef struct _USB_HUB_API    USB_HUB_API;
+ #define USB_CLEAR_FEATURE_REQUEST_TIMEOUT  10
+ 
+ //
+-// Bus raises TPL to TPL_NOTIFY to serialize all its operations
++// Bus raises TPL to TPL_CALLBACK to serialize all its operations
+ // to protect shared data structures.
+ //
+-#define  USB_BUS_TPL  TPL_NOTIFY
++#define  USB_BUS_TPL  TPL_CALLBACK
+ 
+ #define  USB_INTERFACE_SIGNATURE  SIGNATURE_32 ('U', 'S', 'B', 'I')
+ #define  USB_BUS_SIGNATURE        SIGNATURE_32 ('U', 'S', 'B', 'B')
+diff --git a/MdePkg/Include/AArch64/AsmMacroLib.h b/MdePkg/Include/AArch64/AsmMacroLib.h
+index ccd834359a..439b96b168 100644
+--- a/MdePkg/Include/AArch64/AsmMacroLib.h
++++ b/MdePkg/Include/AArch64/AsmMacroLib.h
+@@ -37,10 +37,10 @@
+   Name:                                           ; \
+   AARCH64_BTI(c)
+ 
+-#define ASM_FUNC(Name)  _ASM_FUNC(ASM_PFX(Name), .text. ## Name)
++#define ASM_FUNC(Name)  _ASM_FUNC(ASM_PFX(Name), .text)
+ 
+ #define ASM_FUNC_ALIGN(Name, Align)  \
+-  _ASM_FUNC_ALIGN(ASM_PFX(Name), .text. ## Name, Align)
++  _ASM_FUNC_ALIGN(ASM_PFX(Name), .text, Align)
+ 
+ #define MOV32(Reg, Val)                             \
+   movz      Reg, ((Val) >> 16) & 0xffff, lsl #16  ; \
+diff --git a/SecurityPkg/DeviceSecurity/SpdmLib/libspdm b/SecurityPkg/DeviceSecurity/SpdmLib/libspdm
+--- a/SecurityPkg/DeviceSecurity/SpdmLib/libspdm
++++ b/SecurityPkg/DeviceSecurity/SpdmLib/libspdm
+@@ -1 +1 @@
+-Subproject commit f55cf6d48ec69b4ac60a63903e9c6a2cb0fd155d
++Subproject commit f55cf6d48ec69b4ac60a63903e9c6a2cb0fd155d-dirty
+diff --git a/SecurityPkg/Library/AuthVariableLib/AuthService.c b/SecurityPkg/Library/AuthVariableLib/AuthService.c
+index d6e9f9f815..3bec1eee7c 100644
+--- a/SecurityPkg/Library/AuthVariableLib/AuthService.c
++++ b/SecurityPkg/Library/AuthVariableLib/AuthService.c
+@@ -29,6 +29,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
+ 
+ #include <Protocol/VariablePolicy.h>
+ #include <Library/VariablePolicyLib.h>
++#include <Library/UefiRuntimeLib.h>
+ 
+ #define SHA_DIGEST_SIZE_MAX  SHA512_DIGEST_SIZE
+ 
+@@ -2570,6 +2571,10 @@ VerifyTimeBasedPayloadAndUpdate (
+   AUTH_VARIABLE_INFO             OrgVariableInfo;
+   BOOLEAN                        IsDel;
+ 
++  if (EfiAtRuntime ()) {
++    return EFI_WRITE_PROTECTED;
++  }
++
+   ZeroMem (&OrgVariableInfo, sizeof (OrgVariableInfo));
+   FindStatus = mAuthVarLibContextIn->FindVariable (
+                                        VariableName,
+diff --git a/SecurityPkg/Library/AuthVariableLib/AuthVariableLib.inf b/SecurityPkg/Library/AuthVariableLib/AuthVariableLib.inf
+index 0b0f0a9f96..0f605de9b5 100644
+--- a/SecurityPkg/Library/AuthVariableLib/AuthVariableLib.inf
++++ b/SecurityPkg/Library/AuthVariableLib/AuthVariableLib.inf
+@@ -43,6 +43,7 @@
+   BaseCryptLib
+   PlatformSecureLib
+   VariablePolicyLib
++  UefiRuntimeLib
+ 
+ # MU_CHANGE [BEGIN] - TCBZ2506
+ [FeaturePcd]
+diff --git a/UefiCpuPkg/Library/ArmMmuLib/AArch64/ArmMmuLibCore.c b/UefiCpuPkg/Library/ArmMmuLib/AArch64/ArmMmuLibCore.c
+index 7d81c58816..2704666f07 100644
+--- a/UefiCpuPkg/Library/ArmMmuLib/AArch64/ArmMmuLibCore.c
++++ b/UefiCpuPkg/Library/ArmMmuLib/AArch64/ArmMmuLibCore.c
+@@ -33,6 +33,39 @@
+ 
+ STATIC  ARM_REPLACE_LIVE_TRANSLATION_ENTRY  mReplaceLiveEntryFunc = ArmReplaceLiveTranslationEntry;
+ 
++//
++// x1q (SC-51A) change, 2026-11-27 (claude/docs/journal.md #65).
++// On this device, splitting a live 2 MB block with the MMU disabled (ReplaceTableEntry ->
++// ArmReplaceLiveTranslationEntry) sometimes corrupts the next instruction fetch, and the boot stops with
++// a synchronous exception (EC 0x00) in UpdateRegionMappingRecursive. It is triggered by ShmBridgeDxe
++// changing the attributes of a buffer in the same 2 MB block as ArmCpuDxe's own code.
++// Fix: map the whole "DXE Heap" region (x1qPkg MemoryMapLib: 0xA0000000, 0x06400000) with 4 KB pages from
++// the start (ArmConfigureMmu, before the MMU is enabled), so later attribute changes there only rewrite
++// level 3 entries and never need the MMU-off path. Cost: about 50 page table pages (200 KB).
++//
++#define X1Q_PAGES_ONLY_BASE  0xA0000000ULL
++#define X1Q_PAGES_ONLY_END   0xA6400000ULL
++
++STATIC
++BOOLEAN
++X1qForcePageMapping (
++  IN  UINT64  RegionStart,
++  IN  UINT64  BlockMask,
++  IN  INTN    Level
++  )
++{
++  UINT64  BlockStart;
++  UINT64  BlockLast;
++
++  if (Level >= 3) {
++    return FALSE;
++  }
++
++  BlockStart = RegionStart & ~BlockMask;
++  BlockLast  = RegionStart | BlockMask;
++  return (BlockStart < X1Q_PAGES_ONLY_END) && (BlockLast >= X1Q_PAGES_ONLY_BASE);
++}
++
+ /**
+   Whether the current translation regime is either EL1&0 or EL2&0, and
+   therefore supports non-global, ASID-scoped memory mappings.
+@@ -340,6 +373,7 @@ UpdateRegionMappingRecursive (
+     //
+     if ((Level <= 0) || (((RegionStart | BlockEnd) & BlockMask) != 0) ||
+         ((Level < 3) && (((UINT64)PageTable & ~BlockMask) == RegionStart)) ||
++        X1qForcePageMapping (RegionStart, BlockMask, Level) ||   // x1q: see X1Q_PAGES_ONLY_BASE
+         IsTableEntry (*Entry, Level))
+     {
+       ASSERT (Level < 3);
+diff --git a/UefiCpuPkg/Library/CpuExceptionHandlerLib/AArch64/CpuExceptionHandlerLib.c b/UefiCpuPkg/Library/CpuExceptionHandlerLib/AArch64/CpuExceptionHandlerLib.c
+index 9116ba9d96..91633f28af 100644
+--- a/UefiCpuPkg/Library/CpuExceptionHandlerLib/AArch64/CpuExceptionHandlerLib.c
++++ b/UefiCpuPkg/Library/CpuExceptionHandlerLib/AArch64/CpuExceptionHandlerLib.c
+@@ -17,6 +17,9 @@
+ #include <Library/PeCoffGetEntryPointLib.h>
+ #include <Library/PrintLib.h>
+ #include <Library/SerialPortLib.h>
++#include <Library/ArmSmcLib.h>             // x1q: reset after an exception
++#include <Library/TimerLib.h>              // x1q
++#include <IndustryStandard/ArmStdSmc.h>    // x1q
+ #include <Protocol/DebugSupport.h>
+ 
+ #include <CpuExceptionHelpers.h>
+@@ -44,6 +47,45 @@ STATIC CHAR8  *mExceptionTypeString[] = {
+ 
+ STATIC BOOLEAN  mRecursiveException;
+ 
++//
++// x1q (SC-51A) change, 2026-11-27 (claude/docs/journal.md #65).
++// The phone runs unattended: an exception in UEFI must not stop it forever (it used to end in
++// ASSERT + CpuDeadLoop). Keep the dump on the screen for X1Q_EXCEPTION_RESET_DELAY_S seconds (time to take
++// a photo), then reset with PSCI SYSTEM_RESET (the same call as x1qPkg ResetSystemLib ResetCold, verified).
++// If the reset call returns, fall back to the dead loop.
++//
++#define X1Q_EXCEPTION_RESET_DELAY_S  30
++
++STATIC
++VOID
++X1qResetAfterException (
++  IN UINTN  DelaySeconds
++  )
++{
++  STATIC CHAR8 CONST  Msg[]  = "\nx1q: unexpected exception -> PSCI SYSTEM_RESET after a delay (30 s after a dump; photo the screen now)\n";
++  STATIC CHAR8 CONST  Fail[] = "\nx1q: PSCI SYSTEM_RESET returned -> halted\n";
++  ARM_SMC_ARGS        Args;
++  UINTN               Index;
++
++  SerialPortWrite ((UINT8 *)Msg, sizeof Msg - 1);
++  for (Index = 0; Index < DelaySeconds; Index++) {
++    MicroSecondDelay (1000000);
++  }
++
++  {
++    volatile UINTN  *Word = (volatile UINTN *)&Args;   // no BaseMemoryLib in this library
++    for (Index = 0; Index < sizeof (Args) / sizeof (UINTN); Index++) {
++      Word[Index] = 0;
++    }
++  }
++
++  Args.Arg0 = ARM_SMC_ID_PSCI_SYSTEM_RESET;
++  ArmCallSmc (&Args);
++
++  SerialPortWrite ((UINT8 *)Fail, sizeof Fail - 1);
++  CpuDeadLoop ();
++}
++
+ /**
+   Decodes and logs the fault cause of an Instruction or Data Abort
+   by mapping the Fault Status Code bits [5:0] of the ISS field to
+@@ -299,7 +341,7 @@ DumpCpuContext (
+   if (mRecursiveException) {
+     STATIC CHAR8 CONST  Message[] = "\nRecursive exception occurred while dumping the CPU state\n";
+     SerialPortWrite ((UINT8 *)Message, sizeof Message - 1);
+-    CpuDeadLoop ();
++    X1qResetAfterException (5);   // x1q: was CpuDeadLoop ()
+   }
+ 
+   mRecursiveException = TRUE;
+@@ -435,8 +477,8 @@ DumpCpuContext (
+   // aren't guaranteed to succeed.
+   LogToConsole (UnicodeBuffer);
+ 
+-  ASSERT (FALSE);
+-  CpuDeadLoop ();
++  // x1q: was ASSERT (FALSE); CpuDeadLoop ();  (an ASSERT here would also stop or recurse, see x1q.dsc)
++  X1qResetAfterException (X1Q_EXCEPTION_RESET_DELAY_S);
+ }
+ 
+ /**
+diff --git a/UefiCpuPkg/Library/CpuExceptionHandlerLib/DxeCpuExceptionHandlerLib.inf b/UefiCpuPkg/Library/CpuExceptionHandlerLib/DxeCpuExceptionHandlerLib.inf
+index 2aaf921094..ae74ae5986 100644
+--- a/UefiCpuPkg/Library/CpuExceptionHandlerLib/DxeCpuExceptionHandlerLib.inf
++++ b/UefiCpuPkg/Library/CpuExceptionHandlerLib/DxeCpuExceptionHandlerLib.inf
+@@ -98,6 +98,8 @@
+ 
+ [LibraryClasses.AARCH64]
+   ArmLib
++  ArmSmcLib   # x1q: reset after an exception
++  TimerLib    # x1q
+ 
+ [Guids.RISCV64, Guids.AARCH64]
+   gEfiDebugImageInfoTableGuid
+diff --git a/UnitTestFrameworkPkg/Library/CmockaLib/cmocka b/UnitTestFrameworkPkg/Library/CmockaLib/cmocka
+index 1cc9cde344..37c07d7ce0 160000
+--- a/UnitTestFrameworkPkg/Library/CmockaLib/cmocka
++++ b/UnitTestFrameworkPkg/Library/CmockaLib/cmocka
+@@ -1 +1 @@
+-Subproject commit 1cc9cde3448cdd2e000886a26acf1caac2db7cf1
++Subproject commit 37c07d7ce0e20e09c00d404498e88f2a20dff4f5-dirty
+diff --git a/UnitTestFrameworkPkg/Library/GoogleTestLib/googletest b/UnitTestFrameworkPkg/Library/GoogleTestLib/googletest
+index 86add13493..cd8e73f067 160000
+--- a/UnitTestFrameworkPkg/Library/GoogleTestLib/googletest
++++ b/UnitTestFrameworkPkg/Library/GoogleTestLib/googletest
+@@ -1 +1 @@
+-Subproject commit 86add13493e5c881d7e4ba77fb91c1f57752b3a4
++Subproject commit cd8e73f067129f8489e35c7b51c7a68552b289d2-dirty
+diff --git a/UnitTestFrameworkPkg/Library/SubhookLib/subhook b/UnitTestFrameworkPkg/Library/SubhookLib/subhook
+--- a/UnitTestFrameworkPkg/Library/SubhookLib/subhook
++++ b/UnitTestFrameworkPkg/Library/SubhookLib/subhook
+@@ -1 +1 @@
+-Subproject commit 83d4e1ebef3588fae48b69a7352cc21801cb70bc
++Subproject commit 83d4e1ebef3588fae48b69a7352cc21801cb70bc-dirty

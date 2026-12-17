@@ -1,0 +1,14 @@
+[Unit]
+Description=SC-51A: reset the USB-C block before the USB drivers load (keeps the Wi-Fi dongle from being cut off mid-start)
+DefaultDependencies=no
+Before=systemd-udev-trigger.service systemd-udevd.service sysinit.target
+ConditionPathExists=/dev/i2c-0
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=-/usr/local/sbin/x1q-usbc-early
+TimeoutStartSec=15
+
+[Install]
+WantedBy=sysinit.target

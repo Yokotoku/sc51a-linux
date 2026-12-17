@@ -1,0 +1,51 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# SC-51A: power off when the USB-C power is gone, and come back when it returns (Claude, 2026-12-11, user request:
+# "USB抜けたらシャットダウン"). The battery keeps the phone running like a UPS;
+# this server should not run on battery.
+# Rule: no external power (x1q-usbc-power state: vbus=0, or the phone is the SOURCE = powering the hub from the battery)
+# for DELAY_S seconds in a row (not in the first GRACE_S s after boot) -> power off with
+#   - the PMIC cable-power trigger kept (kernel patch 0013, x1q_cbl_on_poweroff = 1): plugging USB-C power in starts
+#     the phone (as x1q-off / x1q-lowbat),
+#   - and, as a fallback in case that does not start it, the PMIC RTC alarm at +FALLBACK_S (PON reason RTC, verified
+#     2026-11-27). If the power is still missing then, this service powers off again after GRACE_S + DELAY_S.
+#     x1q-lowbat clears the alarm on a low battery (the phone then stays off until USB power returns).
+# DELAY_S (default 180) leaves time for x1q-usbc-power's own recoveries (PR_SWAP after 20 s as SOURCE, manual-swap
+# after 60 s with no connection; a 61 s outage recovered that way on 2026-12-01).
+# Waits for shutdown inhibitors (systemd-inhibit --what=shutdown), retried every IV s.
+# /srv/claude/usbloss.disable or DRY=1: log "WOULD POWEROFF" only. Settings: /etc/default/x1q-usbloss.
+# Log: /srv/claude/power/usbloss-<boot>.log
+IV=${IV:-5}; GRACE_S=${GRACE_S:-120}; DELAY_S=${DELAY_S:-180}; FALLBACK_S=${FALLBACK_S:-3600}
+ST=/run/x1q-usbc.state; WAKE=/sys/class/rtc/rtc0/wakealarm
+boot=$(cut -c1-8 /proc/sys/kernel/random/boot_id)
+if mountpoint -q /srv; then D=/srv/claude/power; else D=/run/x1q; fi
+mkdir -p "$D"; L=$D/usbloss-$boot.log
+log() { echo "$(cut -d' ' -f1 /proc/uptime) $*" >> "$L"; sync "$L" 2>/dev/null; }
+up() { cut -d. -f1 /proc/uptime; }
+dry() { [ "${DRY:-0}" = 1 ] || [ -e /srv/claude/usbloss.disable ]; }
+# 0 = external power, 1 = no external power, 2 = unknown (no state yet)
+power() {
+  s=$(cat "$ST" 2>/dev/null) || return 2
+  case $s in *" vbus=0"*) return 1;; SOURCE*) return 1;; *" vbus=1"*) return 0;; esac; return 2; }
+log "# start iv=$IV grace=$GRACE_S delay=$DELAY_S fallback=$FALLBACK_S dry=$(dry && echo 1 || echo 0) state='$(cat $ST 2>/dev/null)'"
+lost=0; prev=x
+while :; do
+  power; p=$?
+  [ "$p" != "$prev" ] && { log "power=$p ($([ $p = 0 ] && echo external || { [ $p = 1 ] && echo NONE || echo unknown; })) state='$(cat $ST 2>/dev/null)'"; prev=$p; }
+  if [ $p = 1 ]; then lost=$((lost + IV)); else lost=0; fi
+  if [ $lost -ge "$DELAY_S" ] && [ "$(up)" -ge "$GRACE_S" ]; then
+    if dry; then log "WOULD POWEROFF: no USB power for ${lost}s (dry-run)"; lost=0
+    else
+      K=$(ls /sys/bus/platform/devices/*pon@800/x1q_cbl_on_poweroff 2>/dev/null | head -1)
+      if [ -n "$K" ] && echo 1 > "$K" && [ "$(cat "$K")" = 1 ]; then cbl=kept; else cbl="NOT kept (knob '$K')"; fi
+      echo 0 > $WAKE 2>/dev/null; echo +"$FALLBACK_S" > $WAKE 2>/dev/null; w=$(cat $WAKE 2>/dev/null)
+      log "POWEROFF: no USB power for ${lost}s, state='$(cat $ST 2>/dev/null)'; cable-power start $cbl; RTC alarm ${w:-NOT set} (+${FALLBACK_S}s)"
+      logger -t x1q-usbloss "no USB power for ${lost}s: power off (cable-power start $cbl, RTC fallback +${FALLBACK_S}s)"
+      sync
+      if systemctl poweroff --check-inhibitors=yes; then sleep 600; fi
+      # blocked by an inhibitor (or failed): undo, try again on the next round
+      log "poweroff refused (inhibitor?): retry"; [ -n "$K" ] && echo 0 > "$K"; echo 0 > $WAKE 2>/dev/null; lost=$((DELAY_S - 30))
+    fi
+  fi
+  sleep "$IV"
+done

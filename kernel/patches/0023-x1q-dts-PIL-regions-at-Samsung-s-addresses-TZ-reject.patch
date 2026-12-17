@@ -1,0 +1,67 @@
+From 540b675c2114c9c3f05eeb20e900ca6c3f21e319 Mon Sep 17 00:00:00 2001
+From: Yokotoku <Yokotoku@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 11:36:51 +0900
+Subject: [PATCH] x1q: dts: PIL regions at Samsung's addresses (TZ rejects
+ mainline's for cdsp/adsp/npu/venus/cvp) (c44)
+
+---
+ .../boot/dts/qcom/sm8250-samsung-x1q.dts      | 40 +++++++++++--------
+ 1 file changed, 24 insertions(+), 16 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts b/arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts
+index 54ef3ac45..d2128575d 100644
+--- a/arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts
+@@ -483,25 +483,33 @@ &adreno_smmu {
+ };
+ 
+ /*
+- * c41 (Claude, 2026-12-05, docs/accel-bringup.md): aDSP and NPU.
+- *
+- * aDSP: the stock Samsung adsp firmware spans 44 MB (0x2c00000; Samsung's dtbo also reserves 44 MB for it, at
+- * 0x8a700000), mainline reserves 29 MB. Re-split the range that is ALREADY reserved (no-map) from 0x8a100000 to
+- * 0x90500000 (adsp 29 MB + spss 1 MB + cdsp_secure_heap 70 MB): adsp 44 MB, spss 1 MB, secure heap 55 MB. Linux
+- * gets no memory more or less. spss and the secure heap are not used by this Linux (no SPSS, no content protection).
+- * The adsp firmware is relocatable, mdt_loader moves it to the start of the region.
++ * c44 (Claude, 2026-12-05, journal #126): the PIL (remote processor firmware) regions at Samsung's addresses.
++ * Measured on this phone with kernel/x1q-modules/x1q-pas-probe (init_image + mem_setup + shutdown, nothing
++ * loaded or started): TrustZone accepts qcom_scm_pas_mem_setup() ONLY at the regions of Samsung's dtbo
++ * (board-id 14) and rejects mainline's sm8250.dtsi addresses with -EINVAL, for cdsp (18), adsp (1), npu (23),
++ * venus (9) and cvp (26). So the regions move to Samsung's layout, all inside the span 0x86900000..0x90500000
++ * that mainline already reserves (no-map): Linux gets no memory more or less. Not moved (they work or are unused):
++ * gpu_mem (the zap shader loads at mainline's 0x8681a000), camera, wlan, ipa.
++ *   0x86900000-0x89200000  old mainline npu/video/cvp/cdsp/slpi area: stays reserved, unused
++ *   0x89200000 slpi 21 MB | 0x8a700000 adsp 44 MB | 0x8d300000 spss 1 MB | 0x8d400000 npu 5 MB
++ *   0x8d900000 video 5 MB | 0x8de00000 cvp 5 MB | 0x8e300000 cdsp 26 MB | 0x8fd00000-0x90500000 cdsp_secure_heap
++ *   (Samsung puts the secure heap at 0x90400000-0x90a00000, partly outside mainline's reserved span; unused here)
+  */
+-&adsp_mem {
+-	reg = <0x0 0x8a100000 0x0 0x2c00000>;
+-};
+-
+-&spss_mem {
+-	reg = <0x0 0x8cd00000 0x0 0x100000>;
++&{/reserved-memory} {
++	x1q_old_pil_mem: x1q-old-pil@86900000 {
++		reg = <0x0 0x86900000 0x0 0x2900000>;
++		no-map;
++	};
+ };
+ 
+-&cdsp_secure_heap {
+-	reg = <0x0 0x8ce00000 0x0 0x3700000>;
+-};
++&slpi_mem { reg = <0x0 0x89200000 0x0 0x1500000>; };
++&adsp_mem { reg = <0x0 0x8a700000 0x0 0x2c00000>; };
++&spss_mem { reg = <0x0 0x8d300000 0x0 0x100000>; };
++&npu_mem { reg = <0x0 0x8d400000 0x0 0x500000>; };
++&video_mem { reg = <0x0 0x8d900000 0x0 0x500000>; };
++&cvp_mem { reg = <0x0 0x8de00000 0x0 0x500000>; };
++&cdsp_mem { reg = <0x0 0x8e300000 0x0 0x1a00000>; };
++&cdsp_secure_heap { reg = <0x0 0x8fd00000 0x0 0x800000>; };
+ 
+ /*
+  * NPU (out-of-tree modules x1q-npucc and x1q-npu, kernel/x1q-modules/; blacklisted at boot, loaded by x1q-accel).
+-- 
+2.53.0
+

@@ -1,0 +1,39 @@
+From 1ec9d99d3e6ef98fa0f27bbeb5d54bcf746fb9b1 Mon Sep 17 00:00:00 2001
+From: Yokotoku <Yokotoku@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 13:03:05 +0900
+Subject: [PATCH] x1q: dts: FastRPC context banks dma-coherent, as in the stock
+ DT (c45)
+
+---
+ .../arm64/boot/dts/qcom/sm8250-samsung-x1q.dts | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts b/arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts
+index d2128575d..25bc29df4 100644
+--- a/arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts
+@@ -624,3 +624,21 @@ cvp: cvp@ab00000 {
+ 		status = "okay";
+ 	};
+ };
++
++/*
++ * c45 (Claude, 2026-12-05, journal #127/#132): the FastRPC context banks are IO-coherent. The stock DT
++ * (uefi/resources/x1q-stock-fdt0.dtb, msm_fastrpc_compute_cb1..15) marks every one dma-coherent; mainline's
++ * sm8250.dtsi does not, and the cDSP then read stale data through a non-cacheable SMMU mapping (random handles
++ * and fds in the reverse calls). Until c45 this was patched at runtime with fastrpc.x1q_dma_coherent=1.
++ */
++&{/soc@0/remoteproc@8300000/glink-edge/fastrpc/compute-cb@1} { dma-coherent; };
++&{/soc@0/remoteproc@8300000/glink-edge/fastrpc/compute-cb@2} { dma-coherent; };
++&{/soc@0/remoteproc@8300000/glink-edge/fastrpc/compute-cb@3} { dma-coherent; };
++&{/soc@0/remoteproc@8300000/glink-edge/fastrpc/compute-cb@4} { dma-coherent; };
++&{/soc@0/remoteproc@8300000/glink-edge/fastrpc/compute-cb@5} { dma-coherent; };
++&{/soc@0/remoteproc@8300000/glink-edge/fastrpc/compute-cb@6} { dma-coherent; };
++&{/soc@0/remoteproc@8300000/glink-edge/fastrpc/compute-cb@7} { dma-coherent; };
++&{/soc@0/remoteproc@8300000/glink-edge/fastrpc/compute-cb@8} { dma-coherent; };
++&{/soc@0/remoteproc@17300000/glink-edge/fastrpc/compute-cb@3} { dma-coherent; };
++&{/soc@0/remoteproc@17300000/glink-edge/fastrpc/compute-cb@4} { dma-coherent; };
++&{/soc@0/remoteproc@17300000/glink-edge/fastrpc/compute-cb@5} { dma-coherent; };
+-- 
+2.53.0
+

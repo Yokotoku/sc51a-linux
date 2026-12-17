@@ -1,0 +1,42 @@
+## @file
+#  x1q HwResetSystemLib.
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 1.29
+  BASE_NAME                      = X1qHwResetSystemLib
+  FILE_GUID                      = edaa47a3-1fa1-4dac-ae76-91eb820e848e
+  MODULE_TYPE                    = BASE
+  VERSION_STRING                 = 1.0
+  LIBRARY_CLASS                  = HwResetSystemLib
+  CONSTRUCTOR                    = X1qResetSystemLibConstructor
+
+[Sources]
+  ResetSystemLib.c
+
+[Packages]
+  ArmPkg/ArmPkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  MdePkg/MdePkg.dec
+
+[LibraryClasses]
+  ArmMonitorLib
+  BaseLib
+  DebugLib
+  IoLib
+  TimerLib
+  UefiBootServicesTableLib
+  DxeServicesTableLib
+  UefiRuntimeServicesTableLib
+
+[Guids]
+  gEfiEventVirtualAddressChangeGuid
+  gEfiEndOfDxeEventGroupGuid
+
+[Protocols]
+  gEfiResetArchProtocolGuid
+
+[BuildOptions]
+  *_*_*_CC_FLAGS = -DX1Q_RESET_RUNTIME_OWNER

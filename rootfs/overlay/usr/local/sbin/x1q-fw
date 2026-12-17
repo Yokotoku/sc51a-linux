@@ -1,0 +1,23 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# SC-51A firewall helper (Claude).
+#   x1q-fw check            : syntax check of /etc/nftables.conf (no change)
+#   x1q-fw apply [secs]     : load it, and ROLL BACK (flush = no firewall) after secs (default 120)
+#                             unless `x1q-fw confirm` is run in time. Use this for every remote change.
+#   x1q-fw confirm          : keep the loaded rules (cancel the rollback)
+#   x1q-fw off              : flush the ruleset (no firewall)
+#   x1q-fw status           : ruleset + rollback timer state
+set -e
+CONF=/etc/nftables.conf; UNIT=x1q-fw-rollback
+case "${1:-status}" in
+  check)   nft -c -f "$CONF" && echo "check OK" ;;
+  apply)   S=${2:-120}; nft -c -f "$CONF"
+           systemctl stop "$UNIT.timer" "$UNIT.service" 2>/dev/null || true
+           systemd-run -q --unit="$UNIT" --on-active="$S" /usr/sbin/nft flush ruleset
+           nft -f "$CONF"
+           echo "applied; rollback in ${S}s unless: x1q-fw confirm" ;;
+  confirm) systemctl stop "$UNIT.timer" 2>/dev/null || true; echo "confirmed (rollback cancelled)" ;;
+  off)     nft flush ruleset; echo "ruleset flushed" ;;
+  status)  nft list ruleset; systemctl list-timers --no-pager "$UNIT*" || true ;;
+  *) echo "usage: x1q-fw check|apply [secs]|confirm|off|status" >&2; exit 2 ;;
+esac

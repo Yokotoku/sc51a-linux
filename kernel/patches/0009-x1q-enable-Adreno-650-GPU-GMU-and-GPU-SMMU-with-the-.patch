@@ -1,0 +1,43 @@
+From 5126435878c97f2af4a053c86c4edb6f6d596765 Mon Sep 17 00:00:00 2001
+From: Yokotoku <Yokotoku@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 11:37:26 +0900
+Subject: [PATCH] x1q: enable Adreno 650 GPU, GMU and GPU SMMU with the stock
+ zap shader (c27)
+
+---
+ .../boot/dts/qcom/sm8250-samsung-x1q.dts      | 22 +++++++++++++++++++
+ 1 file changed, 22 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts b/arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts
+index 9d80cbb22..c60d4ed4e 100644
+--- a/arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts
+@@ -257,3 +257,25 @@ &usb_1_qmpphy {
+ 
+ 	status = "okay";
+ };
++
++/*
++ * Adreno 650 GPU (c27), compute only (mdss / display stays disabled). The driver (msm) is a
++ * module loaded by hand after boot, so a GPU problem cannot stop the boot.
++ * Zap shader: the stock Samsung-signed one from the apnhlos partition (image/a650_zap.mdt +
++ * .b00-.b02), installed under /lib/firmware/qcom/sm8250/samsung/x1q/.
++ */
++&gpu {
++	status = "okay";
++};
++
++&gpu_zap_shader {
++	firmware-name = "qcom/sm8250/samsung/x1q/a650_zap.mdt";
++};
++
++&gmu {
++	status = "okay";
++};
++
++&adreno_smmu {
++	status = "okay";
++};
+-- 
+2.53.0
+

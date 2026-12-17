@@ -1,0 +1,4 @@
+# SC-51A (Claude, 2026-11-30; docs/wifi.md): start wpa_supplicant when a Wi-Fi adapter appears
+# (renamed to wlan0 by /etc/systemd/network/10-wlan.link). The unit stops when the adapter goes away
+# (wpa_supplicant@.service has BindsTo= the device).
+ACTION=="add", SUBSYSTEM=="net", ENV{DEVTYPE}=="wlan", TAG+="systemd", ENV{SYSTEMD_WANTS}+="wpa_supplicant@wlan0.service"

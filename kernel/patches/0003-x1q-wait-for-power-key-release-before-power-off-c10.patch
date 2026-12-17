@@ -1,0 +1,69 @@
+From c71a31989472b4b8462ef76c634915e17e182954 Mon Sep 17 00:00:00 2001
+From: Yokotoku <Yokotoku@users.noreply.github.com>
+Date: Fri, 20 Nov 2026 18:26:20 +0900
+Subject: [PATCH 3/5] x1q: wait for power key release before power-off (c10)
+
+A logind long-press poweroff starts while KPDPWR is still held; if it is
+still held when the PMIC turns off, the PMIC powers back on (KPD) and the
+Samsung bootloader boots or shuts down with 'Invalid pwrkey press'. Poll
+PON_RT_STS.KPDPWR_N_SET (max 15 s) before disabling CBLPWR and powering off.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/power/reset/qcom-pon.c | 27 ++++++++++++++++++++++++++-
+ 1 file changed, 26 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/power/reset/qcom-pon.c b/drivers/power/reset/qcom-pon.c
+index a0f880839..a2132fa51 100644
+--- a/drivers/power/reset/qcom-pon.c
++++ b/drivers/power/reset/qcom-pon.c
+@@ -147,13 +147,17 @@ static DEVICE_ATTR_WO(x1q_pshold);
+  * USB-C power present the PM8150 immediately powers back on because the
+  * CBLPWR_N trigger is enabled in PON_TRIGGER_EN (0x80), PON_REASON1 = CBL.
+  *
+- *  - On SYS_POWER_OFF only: clear CBLPWR_N in PON_TRIGGER_EN so that an
++ *  - On SYS_POWER_OFF only: wait (max 15 s) for the power key to be
++ *    released, then clear CBLPWR_N in PON_TRIGGER_EN so that an
+  *    intentional shutdown stays off until the power key is pressed.
+  *  - At boot: restore CBLPWR_N, and log the PON / POFF reasons.
+  *
+  * Bit layout (downstream qpnp-power-on, matches the observed reason regs):
+  * SMPL=1 RTC=2 DC=3 USB=4 PON1=5 CBLPWR_N=6 KPDPWR_N=7.
+  */
++#define X1Q_PON_RT_STS		0x10
++#define X1Q_PON_KPDPWR_N_SET	BIT(0)
++#define X1Q_KEY_RELEASE_WAIT_MS	15000
+ #define X1Q_PON_TRIGGER_EN	0x80
+ #define X1Q_PON_CBLPWR		BIT(6)
+ #define X1Q_PON_REASON1		0xc0
+@@ -172,6 +176,27 @@ static int x1q_pon_poweroff_notify(struct notifier_block *nb, unsigned long code
+ 	if (code != SYS_POWER_OFF)
+ 		return NOTIFY_DONE;
+ 
++	/*
++	 * A long-press poweroff (logind, ~5 s) starts while the key is still
++	 * held. If KPDPWR is still pressed when the PMIC turns off, it powers
++	 * straight back on (PON reason KPD), and the Samsung bootloader then
++	 * either boots or prints "Invalid pwrkey press. Shutting down!".
++	 * Wait (bounded) for the key to be released before powering off.
++	 */
++	{
++		unsigned int sts = 0;
++		unsigned int waited = 0;
++
++		while (!regmap_read(pon->regmap, pon->baseaddr + X1Q_PON_RT_STS, &sts) &&
++		       (sts & X1Q_PON_KPDPWR_N_SET) && waited < X1Q_KEY_RELEASE_WAIT_MS) {
++			if (waited == 0)
++				dev_emerg(pon->dev, "x1q poweroff: release the power key\n");
++			msleep(50);
++			waited += 50;
++		}
++		dev_emerg(pon->dev, "x1q poweroff: key wait %u ms rt_sts=%02x\n", waited, sts);
++	}
++
+ 	ret = regmap_update_bits(pon->regmap, pon->baseaddr + X1Q_PON_TRIGGER_EN,
+ 				 X1Q_PON_CBLPWR, 0);
+ 	regmap_read(pon->regmap, pon->baseaddr + X1Q_PON_TRIGGER_EN, &val);
+-- 
+2.53.0
+

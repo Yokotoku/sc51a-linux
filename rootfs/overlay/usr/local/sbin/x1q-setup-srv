@@ -1,0 +1,24 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# SC-51A: first-time setup of /srv on a NEW (cloned) phone (Claude, 2026-11-29; docs/clone.md).
+# Formats the "userdata" partition as ext4 label sc51a-data and creates the directories the services use.
+# DESTROYS everything on userdata (on a new phone: the old Android data). Never run it on a phone whose
+# /srv is in use. It refuses when userdata already holds ext4 "sc51a-data" or is mounted.
+# usage: sudo x1q-setup-srv            (asks you to type FORMAT)
+set -eu
+[ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 2; }
+DEV=$(readlink -f /dev/disk/by-partlabel/userdata) || { echo "no partition labelled userdata" >&2; exit 1; }
+N=${DEV##*/}
+grep -qx "PARTNAME=userdata" "/sys/class/block/$N/uevent" || { echo "$DEV is not PARTNAME=userdata" >&2; exit 1; }
+findmnt -rn -S "$DEV" >/dev/null 2>&1 && { echo "$DEV is mounted: refusing" >&2; exit 1; }
+LABEL=$(blkid -o value -s LABEL "$DEV" 2>/dev/null || true); TYPE=$(blkid -o value -s TYPE "$DEV" 2>/dev/null || true)
+[ "$LABEL" = sc51a-data ] && { echo "$DEV already holds ext4 sc51a-data (an existing /srv): refusing" >&2; exit 1; }
+echo "partition: $DEV ($(blockdev --getsize64 "$DEV") bytes), now: type=${TYPE:-none} label=${LABEL:-none}"
+echo "This ERASES the partition and makes a new ext4 file system (label sc51a-data) for /srv."
+printf 'type FORMAT to continue: '; read -r a; [ "$a" = FORMAT ] || { echo aborted; exit 1; }
+mkfs.ext4 -q -F -L sc51a-data "$DEV"
+mount /srv
+install -d -m 755 /srv/claude /srv/backup /srv/flash /srv/tmp
+install -d -m 755 /srv/claude/usbc /srv/claude/power /srv/claude/thermal /srv/claude/net /srv/claude/charge
+echo "OK: /srv mounted:"; df -h /srv
+echo "Next: reboot (services that need /srv, e.g. x1q-charge, start at boot)."

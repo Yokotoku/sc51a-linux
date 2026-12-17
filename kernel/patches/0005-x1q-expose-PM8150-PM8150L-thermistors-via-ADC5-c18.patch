@@ -1,0 +1,134 @@
+From 2f41214d7e6a231d5e873b10bed69467d0ec4ae5 Mon Sep 17 00:00:00 2001
+From: Yokotoku <Yokotoku@users.noreply.github.com>
+Date: Fri, 20 Nov 2026 22:37:15 +0900
+Subject: [PATCH 5/5] x1q: expose PM8150/PM8150L thermistors via ADC5 (c18)
+
+Channel map from the stock SC-51A dtbo. PM8150L GPIO1_100K_PU (wpc_therm)
+is what Samsung's sec-battery uses as battery temperature; the MAX77705
+fuel-gauge temperature does not respond to heat on this board.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../boot/dts/qcom/sm8250-samsung-x1q.dts      | 109 ++++++++++++++++++
+ 1 file changed, 109 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts b/arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts
+index f1d56c240..281f5d2cd 100644
+--- a/arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-samsung-x1q.dts
+@@ -43,3 +43,112 @@ &qupv3_id_0 {
+ &i2c0 {
+ 	status = "okay";
+ };
++
++/*
++ * x1q thermistors (Claude c18). Channel map from the stock SC-51A dtbo
++ * (sec-battery uses PM8150L GPIO1_100K_PU = "wpc_therm" as the battery
++ * temperature, adc-temp). The MAX77705 fuel-gauge temperature is not a real
++ * reading on this board (stuck at 30 C), so these are the only usable
++ * battery/skin temperatures. Read-only monitoring via IIO.
++ */
++&pm8150_adc {
++	channel@4c {
++		reg = <ADC5_XO_THERM_100K_PU>;
++		qcom,ratiometric;
++		qcom,hw-settle-time = <200>;
++		qcom,pre-scaling = <1 1>;
++		label = "xo_therm";
++	};
++
++	channel@4d {
++		reg = <ADC5_AMUX_THM1_100K_PU>;
++		qcom,ratiometric;
++		qcom,hw-settle-time = <200>;
++		qcom,pre-scaling = <1 1>;
++		label = "skin_therm";
++	};
++
++	channel@4e {
++		reg = <ADC5_AMUX_THM2_100K_PU>;
++		qcom,ratiometric;
++		qcom,hw-settle-time = <200>;
++		qcom,pre-scaling = <1 1>;
++		label = "pa_therm1";
++	};
++
++	channel@83 {
++		reg = <ADC5_VPH_PWR>;
++		qcom,pre-scaling = <1 3>;
++		label = "vph_pwr";
++	};
++};
++
++&spmi_bus {
++	pmic@4 {
++		compatible = "qcom,pm8150l", "qcom,spmi-pmic";
++		reg = <0x4 SPMI_USID>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		x1q_pm8150l_adc: adc@3100 {
++			compatible = "qcom,spmi-adc5";
++			reg = <0x3100>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++			#io-channel-cells = <1>;
++			interrupts = <0x4 0x31 0x0 IRQ_TYPE_EDGE_RISING>;
++
++			channel@6 {
++				reg = <ADC5_DIE_TEMP>;
++				qcom,pre-scaling = <1 1>;
++				label = "pm8150l_die_temp";
++			};
++
++			channel@83 {
++				reg = <ADC5_VPH_PWR>;
++				qcom,pre-scaling = <1 3>;
++				label = "pm8150l_vph_pwr";
++			};
++
++			channel@4d {
++				reg = <ADC5_AMUX_THM1_100K_PU>;
++				qcom,ratiometric;
++				qcom,hw-settle-time = <200>;
++				qcom,pre-scaling = <1 1>;
++				label = "usb_therm";
++			};
++
++			channel@4e {
++				reg = <ADC5_AMUX_THM2_100K_PU>;
++				qcom,ratiometric;
++				qcom,hw-settle-time = <200>;
++				qcom,pre-scaling = <1 1>;
++				label = "skin_msm_therm";
++			};
++
++			channel@4f {
++				reg = <ADC5_AMUX_THM3_100K_PU>;
++				qcom,ratiometric;
++				qcom,hw-settle-time = <200>;
++				qcom,pre-scaling = <1 1>;
++				label = "chg_therm";
++			};
++
++			channel@52 {
++				reg = <ADC5_GPIO1_100K_PU>;
++				qcom,ratiometric;
++				qcom,hw-settle-time = <200>;
++				qcom,pre-scaling = <1 1>;
++				label = "batt_wpc_therm";
++			};
++
++			channel@53 {
++				reg = <ADC5_GPIO2_100K_PU>;
++				qcom,ratiometric;
++				qcom,hw-settle-time = <200>;
++				qcom,pre-scaling = <1 1>;
++				label = "wf_therm";
++			};
++		};
++	};
++};
+-- 
+2.53.0
+
